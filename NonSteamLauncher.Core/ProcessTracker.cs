@@ -312,8 +312,7 @@ public class DefaultProcessProvider : IProcessProvider
                 "EOSSDK-Win32-Shipping",
                 "CrashReportClient",
                 "CrashReportClient-Win64-Shipping",
-                "CrashReportClient-Win32-Shipping",
-                "EasyAntiCheat_EOS"
+                "CrashReportClient-Win32-Shipping"
             };
         }
         if (clean.StartsWith("origin2://", StringComparison.OrdinalIgnoreCase) ||

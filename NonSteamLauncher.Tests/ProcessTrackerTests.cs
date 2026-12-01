@@ -436,6 +436,7 @@ public class ProcessTrackerTests
         Assert.Contains("EpicGamesLauncherMigrate", epicProcs);
         Assert.Contains("EpicGamesLauncherSetup", epicProcs);
         Assert.Contains("UnrealVersionSelector", epicProcs);
+        Assert.DoesNotContain("EasyAntiCheat_EOS", epicProcs);
         Assert.DoesNotContain("GalaxyClient", epicProcs);
         Assert.DoesNotContain("EADesktop", epicProcs);
 

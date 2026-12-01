@@ -44,6 +44,7 @@ public class SteamSyncService
             return false;
 
         return exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase) ||
+               exe.Contains("BigPicturePlus", StringComparison.OrdinalIgnoreCase) ||
                exe.Contains("ConsolePc", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -56,8 +57,8 @@ public class SteamSyncService
     }
 
     /// <summary>
-    /// Migrates any existing managed shortcuts (e.g. pointing to NonSteamLauncher.exe) to the configured wrapper exe
-    /// (e.g. ConsolePc.exe) while preserving each shortcut's AppId so all Steam grid artwork and controller configs stay intact.
+    /// Migrates any existing managed shortcuts (e.g. pointing to NonSteamLauncher.exe or ConsolePc.exe) to the configured wrapper exe
+    /// (e.g. BigPicturePlus.exe) while preserving each shortcut's AppId so all Steam grid artwork and controller configs stay intact.
     /// </summary>
     public (int MigratedCount, int UpdatedProfilesCount) MigrateShortcutsToWrapper(Options options)
     {
