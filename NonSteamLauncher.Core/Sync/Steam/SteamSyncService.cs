@@ -38,6 +38,102 @@ public class SteamSyncService
         _artworkService = artworkService ?? new SteamArtworkService(logger: _logger);
     }
 
+    public static bool IsManagedWrapperExe(string? exe)
+    {
+        if (string.IsNullOrWhiteSpace(exe))
+            return false;
+
+        return exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase) ||
+               exe.Contains("ConsolePc", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResolveWrapperExePath(Options options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.WrapperExePath))
+            return options.WrapperExePath.Trim().Trim('"');
+
+        return Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? "NonSteamLauncher.exe";
+    }
+
+    /// <summary>
+    /// Migrates any existing managed shortcuts (e.g. pointing to NonSteamLauncher.exe) to the configured wrapper exe
+    /// (e.g. ConsolePc.exe) while preserving each shortcut's AppId so all Steam grid artwork and controller configs stay intact.
+    /// </summary>
+    public (int MigratedCount, int UpdatedProfilesCount) MigrateShortcutsToWrapper(Options options)
+    {
+        string? steamDir = _steamLocator.FindSteamInstallDirectory(options.SteamPath);
+        if (string.IsNullOrEmpty(steamDir))
+            return (0, 0);
+
+        var profiles = _steamLocator.FindUserProfiles(steamDir);
+        string rawExe = ResolveWrapperExePath(options);
+        string exePath = $"\"{rawExe}\"";
+        string startDir = $"\"{Path.GetDirectoryName(rawExe) ?? ""}\"";
+
+        int migratedTotal = 0;
+        int updatedProfiles = 0;
+
+        foreach (var profileDir in profiles)
+        {
+            string configDir = Path.Combine(profileDir, "config");
+            string shortcutsPath = Path.Combine(configDir, "shortcuts.vdf");
+            string backupPath = Path.Combine(configDir, "shortcuts.vdf.bak");
+
+            if (!File.Exists(shortcutsPath))
+                continue;
+
+            List<SteamShortcut> shortcuts;
+            try
+            {
+                shortcuts = VdfBinaryReader.ReadShortcuts(File.ReadAllBytes(shortcutsPath));
+            }
+            catch
+            {
+                continue;
+            }
+
+            int profileMigrated = 0;
+            foreach (var s in shortcuts)
+            {
+                if (!IsManagedWrapperExe(s.Exe))
+                    continue;
+
+                if (string.Equals(s.Exe.Trim('"'), rawExe, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Preserve existing AppId so Steam grid artwork and Steam Input configs are never lost
+                if (s.AppId == 0)
+                {
+                    s.AppId = SteamCrc32.GenerateAppId(s.Exe, s.AppName);
+                }
+
+                s.Exe = exePath;
+                s.StartDir = startDir;
+                profileMigrated++;
+            }
+
+            if (profileMigrated > 0)
+            {
+                migratedTotal += profileMigrated;
+                if (!options.DryRun)
+                {
+                    try
+                    {
+                        File.Copy(shortcutsPath, backupPath, overwrite: true);
+                        File.WriteAllBytes(shortcutsPath, VdfBinaryWriter.WriteShortcuts(shortcuts));
+                        updatedProfiles++;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError($"Failed migrating shortcuts in '{profileDir}': {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        return (migratedTotal, updatedProfiles);
+    }
+
     private AppSettings ResolveSettings(Options options)
     {
         var settings = AppSettings.Load(options.SettingsFilePath);
@@ -106,7 +202,7 @@ public class SteamSyncService
         // Also discover any direct-exe shortcuts in shortcuts.vdf belonging to known launchers
         foreach (var s in allShortcuts)
         {
-            if (s.Exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase))
+            if (IsManagedWrapperExe(s.Exe))
                 continue;
 
             string cleanExe = s.Exe.Trim('"', '\'');
@@ -148,7 +244,7 @@ public class SteamSyncService
                 }
             }
 
-            if (matchingShortcut != null && matchingShortcut.Exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase))
+            if (matchingShortcut != null && IsManagedWrapperExe(matchingShortcut.Exe))
             {
                 if (!string.IsNullOrEmpty(matchingShortcut.Icon) && File.Exists(matchingShortcut.Icon))
                 {
@@ -271,7 +367,7 @@ public class SteamSyncService
             bool iconsModified = false;
             foreach (var s in shortcuts)
             {
-                if (!s.Exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase))
+                if (!IsManagedWrapperExe(s.Exe))
                     continue;
 
                 if (s.AppId == 0)
@@ -480,7 +576,7 @@ public class SteamSyncService
             return fullInspection;
 
         var profiles = _steamLocator.FindUserProfiles(steamDir);
-        string rawExe = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? "NonSteamLauncher.exe";
+        string rawExe = ResolveWrapperExePath(options);
         string exePath = $"\"{rawExe}\"";
         string startDir = $"\"{Path.GetDirectoryName(rawExe) ?? ""}\"";
 
@@ -526,7 +622,7 @@ public class SteamSyncService
 
                 if (existingShortcut != null)
                 {
-                    if (existingShortcut.Exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase))
+                    if (IsManagedWrapperExe(existingShortcut.Exe))
                     {
                         targetShortcut = existingShortcut;
                         string expectedOptions = BuildLaunchOptions(game.LaunchUri);
@@ -706,7 +802,7 @@ public class SteamSyncService
             return result;
         }
 
-        string rawExe = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? "NonSteamLauncher.exe";
+        string rawExe = ResolveWrapperExePath(options);
         string exePath = $"\"{rawExe}\"";
         string startDir = $"\"{Path.GetDirectoryName(rawExe) ?? ""}\"";
 
@@ -752,7 +848,7 @@ public class SteamSyncService
                 if (existingShortcut != null)
                 {
                     // Check if existing shortcut in Steam is already using NonSteamLauncher
-                    if (existingShortcut.Exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase))
+                    if (IsManagedWrapperExe(existingShortcut.Exe))
                     {
                         if (existingShortcut.AppId == 0)
                         {

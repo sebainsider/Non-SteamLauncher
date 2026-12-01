@@ -13,6 +13,7 @@ public class Options
     public bool ListSteamShortcuts { get; set; }
     public string? RemoveShortcutTitle { get; set; }
     public string? SteamPath { get; set; }
+    public string? WrapperExePath { get; set; }
     public string? SteamGridDbApiKey { get; set; }
     public bool SkipArtwork { get; set; }
     public string? SettingsFilePath { get; set; }

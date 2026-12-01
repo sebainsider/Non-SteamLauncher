@@ -26,6 +26,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\NonSteamLauncher.Core\NonSteamLauncher.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="System.IO" />
     <Using Include="System.Net.Http" />
   </ItemGroup>
