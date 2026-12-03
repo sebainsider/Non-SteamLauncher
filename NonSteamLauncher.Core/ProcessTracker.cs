@@ -10,6 +10,9 @@ public interface IProcessProvider
     int GetRunningInstanceCount(string processName);
     void CloseLauncherProcesses(string launchCommand);
     void KillOverlayProcesses();
+    bool FocusGameWindow(string processName) => false;
+    void MinimizeLauncherWindows(string launchCommand) { }
+    void FocusSteamBigPicture() { }
 }
 
 public class DefaultProcessProvider : IProcessProvider
@@ -176,36 +179,60 @@ public class DefaultProcessProvider : IProcessProvider
     public void CloseLauncherProcesses(string launchCommand)
     {
         var targetProcesses = GetLauncherProcessNames(launchCommand);
+        if (targetProcesses.Length == 0)
+            return;
 
-        foreach (var procName in targetProcesses)
+        // Multi-pass cleanup: launchers like Epic Preview (-installer-session-id) or EA Desktop
+        // can respawn a helper or main process 0.5-1s after initial termination.
+        const int maxPasses = 3;
+        for (int pass = 0; pass < maxPasses; pass++)
         {
-            try
-            {
-                var processes = Process.GetProcessesByName(procName);
-                foreach (var p in processes)
-                {
-                    try
-                    {
-                        _logger.LogInfo($"Terminating launcher process '{p.ProcessName}' (PID: {p.Id})...");
-                        p.Kill(entireProcessTree: true);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug($"Could not terminate process '{procName}' via Process.Kill (PID: {p.Id}): {ex.Message}");
-                    }
-                    finally
-                    {
-                        p.Dispose();
-                    }
-                }
+            bool killedAny = false;
 
-                // Reinforce on Windows with taskkill to eliminate zombie process trees
-                ForceKillProcessTreeWindows(procName);
-            }
-            catch
+            foreach (var procName in targetProcesses)
             {
-                // Ignore process enum errors
+                try
+                {
+                    var processes = Process.GetProcessesByName(procName);
+                    if (processes.Length == 0)
+                        continue;
+
+                    killedAny = true;
+                    foreach (var p in processes)
+                    {
+                        try
+                        {
+                            _logger.LogInfo($"Terminating launcher process '{p.ProcessName}' (PID: {p.Id})...");
+                            p.Kill(entireProcessTree: true);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogDebug($"Could not terminate process '{procName}' via Process.Kill (PID: {p.Id}): {ex.Message}");
+                        }
+                        finally
+                        {
+                            p.Dispose();
+                        }
+                    }
+
+                    // Reinforce on Windows with taskkill to eliminate zombie process trees
+                    ForceKillProcessTreeWindows(procName);
+                }
+                catch
+                {
+                    // Ignore process enum errors
+                }
             }
+
+            // Always do one follow-up verification pass after a short delay to catch delayed respawns
+            if (pass < maxPasses - 1 && (pass == 0 || killedAny))
+            {
+                Thread.Sleep(750);
+                continue;
+            }
+
+            if (!killedAny)
+                break;
         }
     }
 
@@ -331,7 +358,6 @@ public class DefaultProcessProvider : IProcessProvider
                 "EADesktop",
                 "EACefSubProcess",
                 "EALocalHostSvc",
-                "EABackgroundService",
                 "EAWebKit",
                 "EALauncher",
                 "EACrashReporter",
@@ -373,6 +399,282 @@ public class DefaultProcessProvider : IProcessProvider
         // Direct executables (e.g., DRM-free GOG games like witcher3.exe or standalone games)
         // do not invoke a third-party store launcher, so no launcher should be closed.
         return Array.Empty<string>();
+    }
+
+    public bool FocusGameWindow(string processName)
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || string.IsNullOrWhiteSpace(processName))
+            return false;
+
+        try
+        {
+            var pids = Process.GetProcessesByName(processName).Select(p =>
+            {
+                try { return p.Id; }
+                finally { p.Dispose(); }
+            }).ToHashSet();
+
+            if (pids.Count == 0)
+                return false;
+
+            var hwnd = FindBestTopLevelWindowForPids(pids);
+            if (hwnd == IntPtr.Zero)
+                return false;
+
+            BringWindowToForeground(hwnd);
+            _logger.LogInfo($"Brought game window '{processName}' to foreground.");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void MinimizeLauncherWindows(string launchCommand)
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            return;
+
+        var targetProcesses = GetLauncherProcessNames(launchCommand);
+        if (targetProcesses.Length == 0)
+            return;
+
+        try
+        {
+            var pids = new HashSet<int>();
+            foreach (var procName in targetProcesses)
+            {
+                foreach (var p in Process.GetProcessesByName(procName))
+                {
+                    try { pids.Add(p.Id); }
+                    finally { p.Dispose(); }
+                }
+            }
+
+            if (pids.Count == 0)
+                return;
+
+            foreach (var hwnd in FindVisibleTopLevelWindowsForPids(pids))
+            {
+                ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+        catch
+        {
+            // Ignore window enumeration errors
+        }
+    }
+
+    public void FocusSteamBigPicture()
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            return;
+
+        try
+        {
+            var pids = new HashSet<int>();
+            foreach (var procName in new[] { "steamwebhelper", "steam" })
+            {
+                foreach (var p in Process.GetProcessesByName(procName))
+                {
+                    try { pids.Add(p.Id); }
+                    finally { p.Dispose(); }
+                }
+            }
+
+            if (pids.Count == 0)
+                return;
+
+            var hwnd = FindSteamBigPictureWindow(pids);
+            if (hwnd != IntPtr.Zero)
+            {
+                BringWindowToForeground(hwnd);
+                _logger.LogDebug("Restored foreground focus to Steam Big Picture.");
+            }
+        }
+        catch
+        {
+            // Ignore Steam focus errors
+        }
+    }
+
+    private const int SW_SHOWMINNOACTIVE = 7;
+    private const int SW_RESTORE = 9;
+    private const int GWL_EXSTYLE = -20;
+    private const long WS_EX_TOOLWINDOW = 0x00000080L;
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern long GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+    private static List<IntPtr> FindVisibleTopLevelWindowsForPids(HashSet<int> pids)
+    {
+        var results = new List<IntPtr>();
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsWindowVisible(hwnd))
+                return true;
+
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pids.Contains((int)pid))
+            {
+                results.Add(hwnd);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return results;
+    }
+
+    private static IntPtr FindBestTopLevelWindowForPids(HashSet<int> pids)
+    {
+        IntPtr fallback = IntPtr.Zero;
+        IntPtr best = IntPtr.Zero;
+
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsWindowVisible(hwnd))
+                return true;
+
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (!pids.Contains((int)pid))
+                return true;
+
+            long exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0)
+                return true;
+
+            if (fallback == IntPtr.Zero)
+                fallback = hwnd;
+
+            if (GetWindowTextLength(hwnd) > 0)
+            {
+                best = hwnd;
+                return false;
+            }
+
+            return true;
+        }, IntPtr.Zero);
+
+        return best != IntPtr.Zero ? best : fallback;
+    }
+
+    private static IntPtr FindSteamBigPictureWindow(HashSet<int> pids)
+    {
+        IntPtr best = IntPtr.Zero;
+        IntPtr fallback = IntPtr.Zero;
+
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsWindowVisible(hwnd))
+                return true;
+
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (!pids.Contains((int)pid))
+                return true;
+
+            int len = GetWindowTextLength(hwnd);
+            if (len <= 0)
+                return true;
+
+            var sb = new System.Text.StringBuilder(len + 1);
+            GetWindowText(hwnd, sb, sb.Capacity);
+            string title = sb.ToString();
+
+            if (title.Contains("Big Picture", StringComparison.OrdinalIgnoreCase))
+            {
+                best = hwnd;
+                return false;
+            }
+
+            if (title.Equals("Steam", StringComparison.OrdinalIgnoreCase))
+            {
+                fallback = hwnd;
+            }
+
+            return true;
+        }, IntPtr.Zero);
+
+        return best != IntPtr.Zero ? best : fallback;
+    }
+
+    private static void BringWindowToForeground(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return;
+
+        IntPtr fg = GetForegroundWindow();
+        if (fg == hwnd)
+            return;
+
+        if (IsIconic(hwnd))
+        {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        uint currentThread = GetCurrentThreadId();
+        uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
+        uint targetThread = GetWindowThreadProcessId(hwnd, out _);
+
+        bool attachedFg = false;
+        bool attachedTarget = false;
+        try
+        {
+            if (fgThread != 0 && fgThread != currentThread)
+                attachedFg = AttachThreadInput(currentThread, fgThread, true);
+            if (targetThread != 0 && targetThread != currentThread)
+                attachedTarget = AttachThreadInput(currentThread, targetThread, true);
+
+            SetForegroundWindow(hwnd);
+            BringWindowToTop(hwnd);
+        }
+        finally
+        {
+            if (attachedTarget)
+                AttachThreadInput(currentThread, targetThread, false);
+            if (attachedFg)
+                AttachThreadInput(currentThread, fgThread, false);
+        }
     }
 
 }
@@ -417,19 +719,42 @@ public class ProcessTracker
             var launcherTargets = DefaultProcessProvider.GetLauncherProcessNames(options.LaunchCommand);
             if (launcherTargets.Length > 0)
             {
+                // Suppress any launcher window (e.g. EA App popping up on game exit) immediately
+                // and return focus to Steam Big Picture while cloud saves sync.
+                _provider.MinimizeLauncherWindows(options.LaunchCommand);
+                _provider.FocusSteamBigPicture();
+
                 if (options.SyncDelaySeconds > 0)
                 {
                     _logger.LogInfo($"Waiting {options.SyncDelaySeconds}s for launcher cloud saves to sync before closing...");
-                    await Task.Delay(TimeSpan.FromSeconds(options.SyncDelaySeconds), cancellationToken);
+                    var deadline = DateTime.UtcNow.AddSeconds(options.SyncDelaySeconds);
+                    while (DateTime.UtcNow < deadline && !cancellationToken.IsCancellationRequested)
+                    {
+                        var remaining = deadline - DateTime.UtcNow;
+                        var step = remaining > TimeSpan.FromMilliseconds(500)
+                            ? TimeSpan.FromMilliseconds(500)
+                            : remaining;
+                        if (step > TimeSpan.Zero)
+                        {
+                            await Task.Delay(step, cancellationToken);
+                        }
+                        _provider.MinimizeLauncherWindows(options.LaunchCommand);
+                    }
                 }
 
                 _logger.LogInfo($"Closing launcher processes associated with '{options.LaunchCommand}'...");
                 _provider.CloseLauncherProcesses(options.LaunchCommand);
+                _provider.FocusSteamBigPicture();
             }
             else
             {
                 _logger.LogDebug("Direct executable launch: no third-party launcher needs to be closed.");
+                _provider.FocusSteamBigPicture();
             }
+        }
+        else
+        {
+            _provider.FocusSteamBigPicture();
         }
 
         _logger.LogInfo("Game session ended. Non-Steam Launcher exiting with code 0.");
@@ -509,6 +834,8 @@ public class ProcessTracker
         bool hasGameStarted = false;
         DateTime? firstGameDetectedAt = null;
         bool hasWaitedForLauncherHandoff = false;
+        bool hasFocusedGameWindow = false;
+        DateTime? gameWindowWatchStartedAt = null;
         var launcherProcessNames = DefaultProcessProvider.GetLauncherProcessNames(options.LaunchCommand);
         bool isDirectExeWithStoreLauncher = !string.IsNullOrWhiteSpace(options.LaunchCommand)
             && !options.LaunchCommand.Contains("://", StringComparison.Ordinal)
@@ -677,6 +1004,8 @@ public class ProcessTracker
                         _logger.LogInfo($"Initial game process '{primaryProcessName}' exited quickly while store launcher is active; waiting for launcher handoff/relaunch (up to {options.TimeoutSeconds}s)...");
                         hasWaitedForLauncherHandoff = true;
                         hasGameStarted = false;
+                        hasFocusedGameWindow = false;
+                        gameWindowWatchStartedAt = null;
                         trackedGamePids.Clear();
                         startTime = DateTime.UtcNow;
                         continue;
@@ -684,6 +1013,27 @@ public class ProcessTracker
 
                     _logger.LogInfo("All game processes have exited.");
                     return true;
+                }
+            }
+            else if (!hasFocusedGameWindow &&
+                     !string.IsNullOrEmpty(primaryProcessName) &&
+                     !IsLikelyBootstrapper(primaryProcessName))
+            {
+                gameWindowWatchStartedAt ??= DateTime.UtcNow;
+                if (DateTime.UtcNow - gameWindowWatchStartedAt.Value <= TimeSpan.FromSeconds(15))
+                {
+                    if (_provider.FocusGameWindow(primaryProcessName))
+                    {
+                        hasFocusedGameWindow = true;
+                        if (launcherProcessNames.Length > 0)
+                        {
+                            _provider.MinimizeLauncherWindows(options.LaunchCommand);
+                        }
+                    }
+                }
+                else
+                {
+                    hasFocusedGameWindow = true;
                 }
             }
 

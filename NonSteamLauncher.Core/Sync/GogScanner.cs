@@ -1,18 +1,34 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace NonSteamLauncher.Sync;
 
 public class GogScanner : IScanner
 {
+    private static readonly HttpClient CatalogHttpClient = new()
+    {
+        Timeout = TimeSpan.FromMilliseconds(2500)
+    };
+
+    private static readonly ConcurrentDictionary<string, string?> CatalogTitleCache = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly IRegistryReader _registry;
     private readonly Logger? _logger;
+    private readonly Func<string, string?>? _catalogTitleResolver;
 
     public string ScannerName => "GOG Galaxy";
 
-    public GogScanner(IRegistryReader? registry = null, Logger? logger = null)
+    public GogScanner(
+        IRegistryReader? registry = null,
+        Logger? logger = null,
+        Func<string, string?>? catalogTitleResolver = null)
     {
         _registry = registry ?? new WindowsRegistryReader();
         _logger = logger;
+        // Only hit GOG's public catalog API automatically when scanning the real Windows registry;
+        // unit tests passing a mock IRegistryReader stay deterministic and offline unless they inject a resolver.
+        _catalogTitleResolver = catalogTitleResolver ?? (_registry is WindowsRegistryReader ? FetchCatalogTitle : null);
     }
 
     public IReadOnlyList<InstalledGame> Scan()
@@ -50,6 +66,7 @@ public class GogScanner : IScanner
                 if (string.IsNullOrWhiteSpace(gameName))
                     continue;
 
+                string resolvedTitle = ResolveGameTitle(path, gameId, gameName, _catalogTitleResolver, _logger);
                 var (resolvedExe, workingDir) = ResolveGameExecutable(path, gameId, exe, _logger);
                 string? resolvedIcon = ResolveIcon(path, gameId, icon, resolvedExe);
 
@@ -58,7 +75,7 @@ public class GogScanner : IScanner
 
                 games.Add(new InstalledGame
                 {
-                    Title = gameName,
+                    Title = resolvedTitle,
                     Launcher = "GOG Galaxy",
                     LaunchUri = launchUri,
                     InstallDirectory = workingDir ?? path,
@@ -66,11 +83,131 @@ public class GogScanner : IScanner
                     IconPath = resolvedIcon
                 });
 
-                _logger?.LogDebug($"Found GOG game: {gameName} (ID: {gameId}, Exe: {resolvedExe ?? "none"})");
+                _logger?.LogDebug($"Found GOG game: {resolvedTitle} (ID: {gameId}, Exe: {resolvedExe ?? "none"})");
             }
         }
 
         return games;
+    }
+
+    /// <summary>
+    /// Resolves the up-to-date display title for a GOG game.
+    /// GOG's Windows registry <c>gameName</c> and local <c>goggame-*.info</c> often retain legacy product names
+    /// after an in-place rebrand/remaster (e.g. "The Witcher 3: Wild Hunt - Game of the Year Edition" -> "The Witcher 3: Wild Hunt — Remastered").
+    /// Checks GOG's public product API (cached) and local CDPR <c>launcher-configuration.json</c> edition metadata before falling back to the registry name.
+    /// </summary>
+    public static string ResolveGameTitle(
+        string? installPath,
+        string gameId,
+        string registryGameName,
+        Func<string, string?>? catalogTitleResolver = null,
+        Logger? logger = null)
+    {
+        string fallback = registryGameName.Trim();
+
+        // 1. Prefer live GOG catalog title when available (covers any rebranded GOG product)
+        if (catalogTitleResolver != null && !string.IsNullOrWhiteSpace(gameId))
+        {
+            try
+            {
+                string? catalogTitle = catalogTitleResolver(gameId.Trim());
+                if (!string.IsNullOrWhiteSpace(catalogTitle))
+                {
+                    string trimmed = catalogTitle.Trim();
+                    if (!string.Equals(trimmed, fallback, StringComparison.Ordinal))
+                    {
+                        logger?.LogDebug($"GogScanner: Resolved updated GOG catalog title for {gameId}: '{fallback}' -> '{trimmed}'");
+                    }
+                    return trimmed;
+                }
+            }
+            catch (Exception ex)
+            {
+                logger?.LogDebug($"GogScanner: Catalog title lookup failed for {gameId}: {ex.Message}");
+            }
+        }
+
+        // 2. Offline local fallback: check launcher-configuration.json editions (e.g. CDPR Witcher 3 Remastered)
+        string? cleanInstallPath = installPath?.Trim('"', '\'');
+        if (!string.IsNullOrEmpty(cleanInstallPath) && Directory.Exists(cleanInstallPath))
+        {
+            string launcherCfg = Path.Combine(cleanInstallPath, "launcher-configuration.json");
+            if (File.Exists(launcherCfg))
+            {
+                try
+                {
+                    string json = File.ReadAllText(launcherCfg);
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("editions", out var editions) &&
+                        editions.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var edition in editions.EnumerateArray())
+                        {
+                            if (edition.TryGetProperty("name", out var nameProp) &&
+                                string.Equals(nameProp.GetString(), "remasteredEdition", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (Regex.IsMatch(fallback, @"Game of the Year Edition|GOTY", RegexOptions.IgnoreCase))
+                                {
+                                    string updated = Regex.Replace(
+                                        fallback,
+                                        @"\s*[-—–:]\s*(Game of the Year Edition|GOTY)\b",
+                                        " — Remastered",
+                                        RegexOptions.IgnoreCase);
+                                    if (!string.Equals(updated, fallback, StringComparison.Ordinal))
+                                    {
+                                        logger?.LogDebug($"GogScanner: Detected remasteredEdition in launcher-configuration.json: '{fallback}' -> '{updated}'");
+                                        return updated;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger?.LogDebug($"GogScanner: Could not inspect editions in '{launcherCfg}': {ex.Message}");
+                }
+            }
+        }
+
+        return fallback;
+    }
+
+    private static string? FetchCatalogTitle(string gameId)
+    {
+        if (string.IsNullOrWhiteSpace(gameId) || !gameId.All(char.IsDigit))
+            return null;
+
+        if (CatalogTitleCache.TryGetValue(gameId, out var cached))
+            return cached;
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"https://api.gog.com/products/{gameId}");
+            req.Headers.UserAgent.ParseAdd("BigPicturePlus/1.0");
+            using var resp = CatalogHttpClient.Send(req);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            using var stream = resp.Content.ReadAsStream();
+            using var doc = JsonDocument.Parse(stream);
+            if (doc.RootElement.TryGetProperty("title", out var titleProp) &&
+                titleProp.ValueKind == JsonValueKind.String)
+            {
+                string? title = titleProp.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(title))
+                {
+                    CatalogTitleCache[gameId] = title;
+                    return title;
+                }
+            }
+        }
+        catch
+        {
+            // Offline or timeout — do not cache failure so a later scan can succeed
+        }
+
+        return null;
     }
 
     public static (string? realExe, string? workingDir) ResolveGameExecutable(

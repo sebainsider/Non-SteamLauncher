@@ -12,6 +12,9 @@ public class MockProcessProvider : IProcessProvider
     public bool CloseLauncherCalled { get; set; }
     public string? CloseLauncherCommandPassed { get; set; }
     public bool KillOverlayCalled { get; set; }
+    public List<string> FocusedGameProcesses { get; } = new();
+    public bool MinimizeLauncherWindowsCalled { get; set; }
+    public bool FocusSteamBigPictureCalled { get; set; }
 
     private int _snapshotIndex = 0;
 
@@ -66,6 +69,22 @@ public class MockProcessProvider : IProcessProvider
     public void KillOverlayProcesses()
     {
         KillOverlayCalled = true;
+    }
+
+    public bool FocusGameWindow(string processName)
+    {
+        FocusedGameProcesses.Add(processName);
+        return true;
+    }
+
+    public void MinimizeLauncherWindows(string launchCommand)
+    {
+        MinimizeLauncherWindowsCalled = true;
+    }
+
+    public void FocusSteamBigPicture()
+    {
+        FocusSteamBigPictureCalled = true;
     }
 }
 
@@ -645,6 +664,9 @@ public class ProcessTrackerTests
             Assert.Equal(0, exitCode);
             Assert.True(provider.CloseLauncherCalled);
             Assert.Equal(exePath, provider.CloseLauncherCommandPassed);
+            Assert.Contains("UnravelTwo", provider.FocusedGameProcesses);
+            Assert.True(provider.MinimizeLauncherWindowsCalled);
+            Assert.True(provider.FocusSteamBigPictureCalled);
         }
         finally
         {

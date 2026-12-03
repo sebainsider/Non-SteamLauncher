@@ -582,12 +582,15 @@ public class SteamArtworkService
                 return id;
         }
 
-        int dashIdx = title.IndexOf(" - ", StringComparison.Ordinal);
-        if (dashIdx > 0)
+        foreach (var sep in new[] { " - ", " \u2014 ", " \u2013 " })
         {
-            id = SearchSteamGridDbGameIdSingle(title[..dashIdx].Trim(), apiKey);
-            if (id.HasValue)
-                return id;
+            int dashIdx = title.IndexOf(sep, StringComparison.Ordinal);
+            if (dashIdx > 0)
+            {
+                id = SearchSteamGridDbGameIdSingle(title[..dashIdx].Trim(), apiKey);
+                if (id.HasValue)
+                    return id;
+            }
         }
 
         int colonIdx = title.IndexOf(':');

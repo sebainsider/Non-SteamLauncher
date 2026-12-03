@@ -247,6 +247,10 @@ public class SteamSyncService
 
             if (matchingShortcut != null && IsManagedWrapperExe(matchingShortcut.Exe))
             {
+                if (!string.IsNullOrWhiteSpace(matchingShortcut.AppName))
+                {
+                    game.Title = matchingShortcut.AppName.Trim();
+                }
                 if (!string.IsNullOrEmpty(matchingShortcut.Icon) && File.Exists(matchingShortcut.Icon))
                 {
                     game.IconPath = matchingShortcut.Icon;

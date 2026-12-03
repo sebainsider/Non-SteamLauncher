@@ -295,6 +295,65 @@ public class ScannerTests
     }
 
     [Fact]
+    public void GogScanner_UsesCatalogTitle_WhenProductWasRebranded()
+    {
+        var mockRegistry = new MockRegistryReader();
+        mockRegistry.AddSubKey(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games", "1495134320");
+        mockRegistry.AddValue(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1495134320", "gameName", "The Witcher 3: Wild Hunt - Game of the Year Edition");
+        mockRegistry.AddValue(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1495134320", "exe", "REDprelauncher.exe");
+        mockRegistry.AddValue(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1495134320", "path", @"C:\Games\The Witcher 3 Wild Hunt GOTY");
+
+        var scanner = new GogScanner(
+            mockRegistry,
+            catalogTitleResolver: id => id == "1495134320" ? "The Witcher 3: Wild Hunt — Remastered" : null);
+        var games = scanner.Scan();
+
+        Assert.Single(games);
+        Assert.Equal("The Witcher 3: Wild Hunt — Remastered", games[0].Title);
+    }
+
+    [Fact]
+    public void GogScanner_ResolvesRemasteredEdition_FromLauncherConfiguration_WhenOffline()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "GogWitcherRemastered_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string launcherCfg = """
+            {
+                "revision": 3,
+                "gameId": "witcher3",
+                "platform": "gog",
+                "editions": [
+                    { "name": "remasteredEdition" }
+                ]
+            }
+            """;
+            File.WriteAllText(Path.Combine(tempDir, "launcher-configuration.json"), launcherCfg);
+
+            var mockRegistry = new MockRegistryReader();
+            mockRegistry.AddSubKey(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games", "1495134320");
+            mockRegistry.AddValue(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1495134320", "gameName", "The Witcher 3: Wild Hunt - Game of the Year Edition");
+            mockRegistry.AddValue(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1495134320", "exe", "REDprelauncher.exe");
+            mockRegistry.AddValue(@"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1495134320", "path", tempDir);
+
+            var scanner = new GogScanner(mockRegistry, catalogTitleResolver: _ => null);
+            var games = scanner.Scan();
+
+            Assert.Single(games);
+            Assert.Equal("The Witcher 3: Wild Hunt — Remastered", games[0].Title);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, true);
+            }
+        }
+    }
+
+    [Fact]
     public void EAAppScanner_DiscoversGameFromRegistry()
     {
         var mockRegistry = new MockRegistryReader();
