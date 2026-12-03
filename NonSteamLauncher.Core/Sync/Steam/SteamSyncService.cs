@@ -78,7 +78,6 @@ public class SteamSyncService
         {
             string configDir = Path.Combine(profileDir, "config");
             string shortcutsPath = Path.Combine(configDir, "shortcuts.vdf");
-            string backupPath = Path.Combine(configDir, "shortcuts.vdf.bak");
 
             if (!File.Exists(shortcutsPath))
                 continue;
@@ -120,8 +119,7 @@ public class SteamSyncService
                 {
                     try
                     {
-                        File.Copy(shortcutsPath, backupPath, overwrite: true);
-                        File.WriteAllBytes(shortcutsPath, VdfBinaryWriter.WriteShortcuts(shortcuts));
+                        ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
                         updatedProfiles++;
                     }
                     catch (Exception ex)
@@ -401,7 +399,7 @@ public class SteamSyncService
             {
                 try
                 {
-                    File.WriteAllBytes(shortcutsPath, VdfBinaryWriter.WriteShortcuts(shortcuts));
+                    ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
                 }
                 catch { }
             }
@@ -549,7 +547,7 @@ public class SteamSyncService
             {
                 try
                 {
-                    File.WriteAllBytes(shortcutsPath, VdfBinaryWriter.WriteShortcuts(shortcuts));
+                    ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
                 }
                 catch { }
             }
@@ -597,24 +595,13 @@ public class SteamSyncService
             string configDir = Path.Combine(profileDir, "config");
             string gridDir = Path.Combine(configDir, "grid");
             string shortcutsPath = Path.Combine(configDir, "shortcuts.vdf");
-            string backupPath = Path.Combine(configDir, "shortcuts.vdf.bak");
 
-            List<SteamShortcut> shortcuts;
-            if (File.Exists(shortcutsPath))
+            // An unreadable shortcuts.vdf is never treated as empty: writing it back would erase
+            // the user's whole Non-Steam library. Skip the profile and leave the file alone.
+            if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError))
             {
-                try
-                {
-                    byte[] data = File.ReadAllBytes(shortcutsPath);
-                    shortcuts = VdfBinaryReader.ReadShortcuts(data);
-                }
-                catch
-                {
-                    shortcuts = new List<SteamShortcut>();
-                }
-            }
-            else
-            {
-                shortcuts = new List<SteamShortcut>();
+                _logger.LogError($"  Skipping profile {profileId}: 'shortcuts.vdf' could not be read ({loadError}). The file was left untouched.");
+                continue;
             }
 
             int profileAdded = 0;
@@ -723,13 +710,7 @@ public class SteamSyncService
                 try
                 {
                     Directory.CreateDirectory(configDir);
-                    if (File.Exists(shortcutsPath))
-                    {
-                        File.Copy(shortcutsPath, backupPath, overwrite: true);
-                    }
-
-                    byte[] outputData = VdfBinaryWriter.WriteShortcuts(shortcuts);
-                    File.WriteAllBytes(shortcutsPath, outputData);
+                    ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
                     _logger.LogInfo($"  Saved {shortcuts.Count} shortcut(s) to '{shortcutsPath}'.");
                     updatedProfiles++;
                 }
@@ -817,30 +798,21 @@ public class SteamSyncService
             string configDir = Path.Combine(profileDir, "config");
             string gridDir = Path.Combine(configDir, "grid");
             string shortcutsPath = Path.Combine(configDir, "shortcuts.vdf");
-            string backupPath = Path.Combine(configDir, "shortcuts.vdf.bak");
 
             _logger.LogInfo($"Processing Steam user profile: {profileId}");
 
-            List<SteamShortcut> shortcuts;
+            if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError))
+            {
+                // Never "start fresh" here: that would overwrite the user's library with an empty one.
+                _logger.LogError($"  Skipping profile {profileId}: 'shortcuts.vdf' could not be read ({loadError}). The file was left untouched.");
+                result.ErrorMessage = $"Steam profile {profileId} was skipped because its shortcuts.vdf could not be read.";
+                continue;
+            }
+
             if (File.Exists(shortcutsPath))
-            {
-                try
-                {
-                    byte[] data = File.ReadAllBytes(shortcutsPath);
-                    shortcuts = VdfBinaryReader.ReadShortcuts(data);
-                    _logger.LogInfo($"  Loaded {shortcuts.Count} existing shortcut(s) from 'shortcuts.vdf'.");
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError($"  Error reading existing 'shortcuts.vdf' in profile {profileId}: {ex.Message}. Starting fresh.");
-                    shortcuts = new List<SteamShortcut>();
-                }
-            }
+                _logger.LogInfo($"  Loaded {shortcuts.Count} existing shortcut(s) from 'shortcuts.vdf'.");
             else
-            {
-                shortcuts = new List<SteamShortcut>();
                 _logger.LogInfo("  No existing 'shortcuts.vdf' found; a new file will be created.");
-            }
 
             int profileAdded = 0;
             int profileExisting = 0;
@@ -1053,15 +1025,7 @@ public class SteamSyncService
                     {
                         Directory.CreateDirectory(configDir);
 
-                        // Backup existing shortcuts.vdf if it exists
-                        if (File.Exists(shortcutsPath))
-                        {
-                            File.Copy(shortcutsPath, backupPath, overwrite: true);
-                            _logger.LogDebug($"  Backup created at '{backupPath}'.");
-                        }
-
-                        byte[] outputData = VdfBinaryWriter.WriteShortcuts(shortcuts);
-                        File.WriteAllBytes(shortcutsPath, outputData);
+                        ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
                         _logger.LogInfo($"  Saved {shortcuts.Count} shortcut(s) to '{shortcutsPath}'.");
                         result.UpdatedProfilesCount++;
                     }
@@ -1147,7 +1111,6 @@ public class SteamSyncService
             string configDir = Path.Combine(profileDir, "config");
             string gridDir = Path.Combine(configDir, "grid");
             string shortcutsPath = Path.Combine(configDir, "shortcuts.vdf");
-            string backupPath = Path.Combine(configDir, "shortcuts.vdf.bak");
 
             if (!File.Exists(shortcutsPath))
                 continue;
@@ -1201,13 +1164,7 @@ public class SteamSyncService
                     try
                     {
                         Directory.CreateDirectory(configDir);
-                        if (File.Exists(shortcutsPath))
-                        {
-                            File.Copy(shortcutsPath, backupPath, overwrite: true);
-                        }
-
-                        byte[] outputData = VdfBinaryWriter.WriteShortcuts(shortcuts);
-                        File.WriteAllBytes(shortcutsPath, outputData);
+                        ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
                         _logger.LogInfo($"  Saved {shortcuts.Count} remaining shortcut(s) to '{shortcutsPath}'.");
                         updatedProfiles++;
 

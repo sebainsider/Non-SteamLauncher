@@ -353,16 +353,17 @@ public class SteamArtworkService
 
         foreach (var (pieceType, candidate) in selection.SelectedPieces)
         {
-            if (candidate == null || string.IsNullOrWhiteSpace(candidate.Url))
+            if (candidate == null || !IsHttpUrl(candidate.Url))
                 continue;
 
             byte[]? bytes = DownloadBytes(candidate.Url);
             if (bytes is not { Length: > 0 })
                 continue;
 
-            string ext = !string.IsNullOrWhiteSpace(candidate.Extension)
-                ? candidate.Extension
-                : GetExtensionFromUrl(candidate.Url, pieceType == ArtworkPieceType.Icon ? ".ico" : ".png");
+            // The selection can come from an API client, so the extension is never trusted as given:
+            // it becomes part of a file name and must be one of the known image extensions.
+            string ext = NormalizeArtworkExtension(candidate.Extension)
+                ?? GetExtensionFromUrl(candidate.Url, pieceType == ArtworkPieceType.Icon ? ".ico" : ".png");
 
             string baseName = pieceType switch
             {
@@ -953,6 +954,48 @@ public class SteamArtworkService
         }
     }
 
+    /// <summary>
+    /// Returns the canonical form of a supported artwork extension (".png", ".jpg", ".ico"),
+    /// or null for anything else, including values carrying path separators or traversal.
+    /// </summary>
+    public static string? NormalizeArtworkExtension(string? extension)
+    {
+        if (string.IsNullOrWhiteSpace(extension))
+            return null;
+
+        string ext = extension.Trim().ToLowerInvariant();
+        if (!ext.StartsWith('.'))
+            ext = "." + ext;
+
+        return ext switch
+        {
+            ".png" => ".png",
+            ".jpg" or ".jpeg" => ".jpg",
+            ".ico" => ".ico",
+            _ => null
+        };
+    }
+
+    public static bool IsHttpUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url) &&
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+        (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp);
+
+    /// <summary>True when <paramref name="fileName"/> is a bare file name that stays inside <paramref name="directory"/>.</summary>
+    public static bool IsSafeAssetFileName(string directory, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) ||
+            fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string root = Path.GetFullPath(directory);
+        string full = Path.GetFullPath(Path.Combine(root, fileName));
+        return string.Equals(Path.GetDirectoryName(full), root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string GetExtensionFromUrl(string url, string fallbackExt)
     {
         try
@@ -997,6 +1040,9 @@ public class SteamArtworkService
     {
         try
         {
+            if (!IsSafeAssetFileName(gridDir, fileName))
+                return false;
+
             string fullPath = Path.Combine(gridDir, fileName);
             File.WriteAllBytes(fullPath, bytes);
             return true;
