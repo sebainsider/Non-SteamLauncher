@@ -536,6 +536,124 @@ public class ProcessTrackerTests
     {
         Assert.Equal(expected, ProcessTracker.InferTargetProcessName(command));
     }
+
+    [Fact]
+    public void GetLauncherProcessNames_DetectsEAAppDirectExe_ViaInstallerManifest()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"nsl-ea-test-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(tempDir, "__Installer"));
+            File.WriteAllText(Path.Combine(tempDir, "__Installer", "installerdata.xml"), "<DiPManifest />");
+            string exePath = Path.Combine(tempDir, "UnravelTwo.exe");
+            File.WriteAllBytes(exePath, Array.Empty<byte>());
+
+            var launcherProcs = DefaultProcessProvider.GetLauncherProcessNames(exePath);
+
+            Assert.Contains("EADesktop", launcherProcs);
+            Assert.Contains("EACefSubProcess", launcherProcs);
+            Assert.Contains("EALocalHostSvc", launcherProcs);
+
+            string launchOpts = NonSteamLauncher.Sync.Steam.SteamSyncService.BuildLaunchOptions(exePath);
+            Assert.Contains("--close-launcher", launchOpts);
+            Assert.Contains("--disable-overlay", launchOpts);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_EADirectExe_WaitsForLauncherHandoffAndClosesEADesktop()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"nsl-ea-handoff-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(tempDir, "__Installer"));
+            File.WriteAllText(Path.Combine(tempDir, "__Installer", "installerdata.xml"), "<DiPManifest />");
+            string exePath = Path.Combine(tempDir, "UnravelTwo.exe");
+            File.WriteAllBytes(exePath, Array.Empty<byte>());
+
+            var provider = new MockProcessProvider();
+
+            var initialProcs = new List<ProcessInfo>
+            {
+                new(10, "system")
+            };
+
+            // 1. Initial stub UnravelTwo.exe starts and spawns EADesktop
+            var stubStartedProcs = new List<ProcessInfo>
+            {
+                new(10, "system"),
+                new(100, "UnravelTwo"),
+                new(200, "EADesktop"),
+                new(201, "EACefSubProcess")
+            };
+
+            // 2. Stub exits while EADesktop prepares the real game launch
+            var handoffInProgressProcs = new List<ProcessInfo>
+            {
+                new(10, "system"),
+                new(200, "EADesktop"),
+                new(201, "EACefSubProcess")
+            };
+
+            // 3. EADesktop relaunches the real UnravelTwo.exe (new PID 300)
+            var realGameRunningProcs = new List<ProcessInfo>
+            {
+                new(10, "system"),
+                new(200, "EADesktop"),
+                new(201, "EACefSubProcess"),
+                new(300, "UnravelTwo")
+            };
+
+            // 4. User closes the real game; EADesktop stays open until wrapper closes it
+            var realGameExitedProcs = new List<ProcessInfo>
+            {
+                new(10, "system"),
+                new(200, "EADesktop"),
+                new(201, "EACefSubProcess")
+            };
+
+            provider.SnapshotsToReturn = new List<ProcessSnapshot>
+            {
+                new(initialProcs),          // initial snapshot
+                new(stubStartedProcs),      // detects stub PID 100
+                new(handoffInProgressProcs),// stub exited -> activeCount == 0
+                new(handoffInProgressProcs),// 1.5s recheck -> triggers handoff wait
+                new(handoffInProgressProcs),// waiting for relaunch
+                new(realGameRunningProcs),  // detects real game PID 300
+                new(realGameExitedProcs),   // real game exited
+                new(realGameExitedProcs)    // 1.5s recheck -> ends session
+            };
+
+            var tracker = new ProcessTracker(provider, _logger);
+            var options = new Options
+            {
+                LaunchCommand = exePath,
+                CloseLauncher = true,
+                SyncDelaySeconds = 0,
+                TimeoutSeconds = 10
+            };
+
+            int exitCode = await tracker.RunAsync(options);
+
+            Assert.Equal(0, exitCode);
+            Assert.True(provider.CloseLauncherCalled);
+            Assert.Equal(exePath, provider.CloseLauncherCommandPassed);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
 }
 
 

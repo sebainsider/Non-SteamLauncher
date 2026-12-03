@@ -319,10 +319,31 @@ public class DefaultProcessProvider : IProcessProvider
             clean.StartsWith("origin://", StringComparison.OrdinalIgnoreCase) ||
             clean.StartsWith("eadm://", StringComparison.OrdinalIgnoreCase) ||
             clean.StartsWith("ea://", StringComparison.OrdinalIgnoreCase) ||
+            clean.StartsWith("link2ea://", StringComparison.OrdinalIgnoreCase) ||
             clean.Contains("EADesktop", StringComparison.OrdinalIgnoreCase) ||
-            clean.Contains("EALauncher", StringComparison.OrdinalIgnoreCase))
+            clean.Contains("EALauncher", StringComparison.OrdinalIgnoreCase) ||
+            clean.Contains("EA Games", StringComparison.OrdinalIgnoreCase) ||
+            clean.Contains("Origin Games", StringComparison.OrdinalIgnoreCase) ||
+            Sync.EAAppScanner.HasEAInstallerManifest(clean))
         {
-            return new[] { "EADesktop", "EABackgroundService", "EAWebKit", "EALauncher", "EACrashReporter", "EACoreServer", "Origin", "OriginClientService", "OriginWebHelperService" };
+            return new[]
+            {
+                "EADesktop",
+                "EACefSubProcess",
+                "EALocalHostSvc",
+                "EABackgroundService",
+                "EAWebKit",
+                "EALauncher",
+                "EACrashReporter",
+                "EAErrorReporter",
+                "EACoreServer",
+                "EALink",
+                "Link2EA",
+                "EASteamProxy",
+                "Origin",
+                "OriginClientService",
+                "OriginWebHelperService"
+            };
         }
         if (clean.StartsWith("uplay://", StringComparison.OrdinalIgnoreCase) ||
             clean.StartsWith("ubisoft://", StringComparison.OrdinalIgnoreCase) ||
@@ -486,6 +507,12 @@ public class ProcessTracker
         var trackedGamePids = new HashSet<int>();
         string? primaryProcessName = effectiveProcessName;
         bool hasGameStarted = false;
+        DateTime? firstGameDetectedAt = null;
+        bool hasWaitedForLauncherHandoff = false;
+        var launcherProcessNames = DefaultProcessProvider.GetLauncherProcessNames(options.LaunchCommand);
+        bool isDirectExeWithStoreLauncher = !string.IsNullOrWhiteSpace(options.LaunchCommand)
+            && !options.LaunchCommand.Contains("://", StringComparison.Ordinal)
+            && launcherProcessNames.Length > 0;
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -556,16 +583,23 @@ public class ProcessTracker
                 if (trackedGamePids.Count > 0)
                 {
                     hasGameStarted = true;
+                    firstGameDetectedAt ??= DateTime.UtcNow;
                 }
                 else if (!string.IsNullOrEmpty(effectiveProcessName) && _provider.GetRunningInstanceCount(effectiveProcessName) > 0)
                 {
                     _logger.LogInfo($"Detected running instance of explicit process: '{effectiveProcessName}'");
                     hasGameStarted = true;
+                    firstGameDetectedAt ??= DateTime.UtcNow;
                 }
                 else
                 {
                     if (DateTime.UtcNow - startTime > timeoutSpan)
                     {
+                        if (hasWaitedForLauncherHandoff)
+                        {
+                            _logger.LogWarning($"Game process '{primaryProcessName}' did not relaunch within {options.TimeoutSeconds}s after launcher handoff. Ending session.");
+                            return true;
+                        }
                         return false;
                     }
 
@@ -631,6 +665,23 @@ public class ProcessTracker
 
                 if (recheckActiveCount == 0)
                 {
+                    // Direct-exe store games (e.g. EA App / EA Play titles like UnravelTwo.exe)
+                    // often exit their initial stub process within a few seconds after spawning
+                    // EADesktop.exe, which then validates the license and relaunches the real game.
+                    if (isDirectExeWithStoreLauncher &&
+                        !hasWaitedForLauncherHandoff &&
+                        firstGameDetectedAt.HasValue &&
+                        (DateTime.UtcNow - firstGameDetectedAt.Value) < TimeSpan.FromSeconds(20) &&
+                        IsInteractiveStoreLauncherRunning(recheckSnapshot, launcherProcessNames))
+                    {
+                        _logger.LogInfo($"Initial game process '{primaryProcessName}' exited quickly while store launcher is active; waiting for launcher handoff/relaunch (up to {options.TimeoutSeconds}s)...");
+                        hasWaitedForLauncherHandoff = true;
+                        hasGameStarted = false;
+                        trackedGamePids.Clear();
+                        startTime = DateTime.UtcNow;
+                        continue;
+                    }
+
                     _logger.LogInfo("All game processes have exited.");
                     return true;
                 }
@@ -641,6 +692,32 @@ public class ProcessTracker
         }
 
         return trackedGamePids.Count > 0;
+    }
+
+    private static readonly HashSet<string> BackgroundOnlyLauncherServices = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "EABackgroundService",
+        "OriginClientService",
+        "OriginWebHelperService",
+        "GalaxyClientService",
+        "GalaxyCommunication",
+        "UplayService",
+        "GamingServices",
+        "gamingservicesnet"
+    };
+
+    private static bool IsInteractiveStoreLauncherRunning(ProcessSnapshot snapshot, string[] launcherProcessNames)
+    {
+        foreach (var procName in launcherProcessNames)
+        {
+            if (BackgroundOnlyLauncherServices.Contains(procName))
+                continue;
+
+            if (snapshot.Processes.Values.Any(name => name.Equals(procName, StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+
+        return false;
     }
 
     private static bool CheckIfLauncherWasRunningInitially(ProcessSnapshot initialSnapshot, string launchCommand)

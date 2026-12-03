@@ -334,6 +334,30 @@ public class EAAppScanner : IScanner
         return (title, exePath, contentId);
     }
 
+    public static bool HasEAInstallerManifest(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        try
+        {
+            string clean = path.Trim('"', '\'');
+            if (clean.Contains("://", StringComparison.Ordinal))
+                return false;
+
+            string? dir = File.Exists(clean) ? Path.GetDirectoryName(clean) : clean;
+            for (int depth = 0; depth < 3 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                if (File.Exists(Path.Combine(dir, "__Installer", "installerdata.xml")))
+                    return true;
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
     public static string CleanGameTitle(string rawTitle)
     {
         if (string.IsNullOrWhiteSpace(rawTitle))

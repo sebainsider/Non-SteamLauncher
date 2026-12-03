@@ -46,11 +46,17 @@ public static class LauncherFilter
 
         // EA / Origin
         "EADesktop",
+        "EACefSubProcess",
+        "EALocalHostSvc",
         "EABackgroundService",
         "EAWebKit",
         "EALauncher",
         "EACrashReporter",
+        "EAErrorReporter",
         "EACoreServer",
+        "EALink",
+        "Link2EA",
+        "EASteamProxy",
         "Origin",
         "OriginClientService",
         "OriginWebHelperService",

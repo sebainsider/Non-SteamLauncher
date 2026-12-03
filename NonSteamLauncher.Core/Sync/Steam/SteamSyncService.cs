@@ -1373,26 +1373,7 @@ public class SteamSyncService
                fileName.Equals("Battle.net.exe", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool HasEAInstallerManifest(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-            return false;
-
-        try
-        {
-            string clean = path.Trim('"', '\'');
-            string? dir = File.Exists(clean) ? Path.GetDirectoryName(clean) : clean;
-            for (int depth = 0; depth < 3 && !string.IsNullOrEmpty(dir); depth++)
-            {
-                if (File.Exists(Path.Combine(dir, "__Installer", "installerdata.xml")))
-                    return true;
-                dir = Path.GetDirectoryName(dir);
-            }
-        }
-        catch { }
-
-        return false;
-    }
+    private static bool HasEAInstallerManifest(string? path) => EAAppScanner.HasEAInstallerManifest(path);
 
     public static string BuildLaunchOptions(string launchUri)
     {
