@@ -156,7 +156,7 @@ public class SteamSyncService
         ResolveSettings(options);
         var result = new SteamSyncResult();
 
-        _logger.LogInfo("=== Inspecting Steam Library & Installed Games ===");
+        _logger.LogDebug("=== Inspecting Steam Library & Installed Games ===");
         var games = _gameDetector.DetectAllGames().ToList();
         result.DetectedGamesCount = games.Count;
 
@@ -327,7 +327,7 @@ public class SteamSyncService
         }
 
         result.Success = true;
-        _logger.LogInfo($"Inspection complete: {result.ExistingGames.Count} synced, {result.PendingGames.Count} available to add.");
+        _logger.LogDebug($"Inspection complete: {result.ExistingGames.Count} synced, {result.PendingGames.Count} available to add.");
         return result;
     }
 

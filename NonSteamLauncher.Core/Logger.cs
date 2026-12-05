@@ -1,4 +1,4 @@
-namespace NonSteamLauncher;
+﻿namespace NonSteamLauncher;
 
 public enum LogLevel
 {
@@ -10,6 +10,10 @@ public enum LogLevel
 
 public class Logger
 {
+    // Size-based rotation: nonsteamlauncher.log plus .1/.2/.3, so the log never grows past ~20 MB.
+    public const long MaxLogBytes = 5 * 1024 * 1024;
+    public const int MaxRotatedFiles = 3;
+
     private readonly bool _verbose;
     private readonly string _logFilePath;
     private readonly object _lock = new();
@@ -97,12 +101,39 @@ public class Logger
         {
             lock (_lock)
             {
+                RotateIfNeeded(_logFilePath);
                 File.AppendAllText(_logFilePath, line + Environment.NewLine);
             }
         }
         catch
         {
             // Ignore file write errors
+        }
+    }
+
+    /// <summary>
+    /// Moves the log to .1 (and .1 to .2, and so on) once it reaches <see cref="MaxLogBytes"/>,
+    /// dropping the oldest copy. Several processes share this file, so a lost race is simply ignored.
+    /// </summary>
+    public static void RotateIfNeeded(string logFilePath)
+    {
+        try
+        {
+            var info = new FileInfo(logFilePath);
+            if (!info.Exists || info.Length < MaxLogBytes)
+                return;
+
+            for (var i = MaxRotatedFiles; i >= 1; i--)
+            {
+                var src = i == 1 ? logFilePath : $"{logFilePath}.{i - 1}";
+                var dst = $"{logFilePath}.{i}";
+                if (File.Exists(src))
+                    File.Move(src, dst, overwrite: true);
+            }
+        }
+        catch
+        {
+            // Another process rotated or holds the file: keep appending.
         }
     }
 }
