@@ -10,6 +10,11 @@ public class MockProcessProvider : IProcessProvider
     public bool LaunchResult { get; set; } = true;
     public string? LastLaunchedCommand { get; private set; }
     public bool CloseLauncherCalled { get; set; }
+    public int CloseLauncherCallCount { get; private set; }
+    /// <summary>Runs on each call to close the launcher, with the number of the call.</summary>
+    public Action<int>? OnCloseLauncher { get; set; }
+    /// <summary>Runs on each call to minimize the launcher's windows.</summary>
+    public Action? OnMinimizeLauncherWindows { get; set; }
     public string? CloseLauncherCommandPassed { get; set; }
     public bool KillOverlayCalled { get; set; }
     public List<string> FocusedGameProcesses { get; } = new();
@@ -64,6 +69,8 @@ public class MockProcessProvider : IProcessProvider
     {
         CloseLauncherCalled = true;
         CloseLauncherCommandPassed = launchCommand;
+        CloseLauncherCallCount++;
+        OnCloseLauncher?.Invoke(CloseLauncherCallCount);
     }
 
     public void KillOverlayProcesses()
@@ -80,6 +87,7 @@ public class MockProcessProvider : IProcessProvider
     public void MinimizeLauncherWindows(string launchCommand)
     {
         MinimizeLauncherWindowsCalled = true;
+        OnMinimizeLauncherWindows?.Invoke();
     }
 
     public void FocusSteamBigPicture()
@@ -269,6 +277,131 @@ public class ProcessTrackerTests
         Assert.Equal(0, exitCode);
         Assert.True(provider.CloseLauncherCalled);
         Assert.Equal("com.epicgames.launcher://apps/Item?action=launch", provider.CloseLauncherCommandPassed);
+    }
+
+    private const string EpicLaunch = "com.epicgames.launcher://apps/Item?action=launch";
+
+    /// <summary>
+    /// The launcher's windows are also minimized once while the game runs. After the game, the
+    /// first time is right after the tracker has noted whether the launcher is running.
+    /// </summary>
+    private static bool GameHasEnded(MockProcessProvider provider) => provider.InstanceCounts["AlanWake2"] == 0;
+
+    private async Task<int> RunEpicGameToItsEnd(MockProcessProvider provider, ProcessTracker tracker)
+    {
+        provider.InstanceCounts["AlanWake2"] = 1;
+        var options = new Options
+        {
+            LaunchCommand = EpicLaunch,
+            ProcessName = "AlanWake2",
+            CloseLauncher = true,
+            SyncDelaySeconds = 0,
+            TimeoutSeconds = 5
+        };
+
+        var trackerTask = tracker.RunAsync(options);
+        await Task.Delay(600);
+        provider.InstanceCounts["AlanWake2"] = 0;
+        return await trackerTask;
+    }
+
+    [Fact]
+    public async Task RunAsync_LauncherRestartsItselfAfterTheGame_IsClosedOnceItIsBack()
+    {
+        // The Epic Games Launcher installing a forced update: running when the game ends, gone
+        // when its turn to be closed comes, and started again by its installer a moment later.
+        var provider = new MockProcessProvider();
+        provider.InstanceCounts["EpicGamesLauncher"] = 1;
+        provider.OnMinimizeLauncherWindows = () =>
+        {
+            if (GameHasEnded(provider) && provider.CloseLauncherCallCount == 0)
+                provider.InstanceCounts["EpicGamesLauncher"] = 0;
+        };
+        provider.OnCloseLauncher = call =>
+        {
+            if (call == 1)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(400);
+                    provider.InstanceCounts["EpicGamesLauncher"] = 1;
+                });
+            }
+            else
+            {
+                provider.InstanceCounts["EpicGamesLauncher"] = 0;
+            }
+        };
+
+        var tracker = new ProcessTracker(provider, _logger)
+        {
+            LauncherRestartWatch = TimeSpan.FromSeconds(5),
+            LauncherRestartSettle = TimeSpan.FromMilliseconds(100)
+        };
+
+        int exitCode = await RunEpicGameToItsEnd(provider, tracker);
+
+        Assert.Equal(0, exitCode);
+        Assert.Equal(2, provider.CloseLauncherCallCount);
+        Assert.Equal(0, provider.InstanceCounts["EpicGamesLauncher"]);
+    }
+
+    [Fact]
+    public async Task RunAsync_LauncherThatLeftAndDoesNotComeBack_StopsWaiting()
+    {
+        var provider = new MockProcessProvider();
+        provider.InstanceCounts["EpicGamesLauncher"] = 1;
+        provider.OnMinimizeLauncherWindows = () =>
+        {
+            if (GameHasEnded(provider))
+                provider.InstanceCounts["EpicGamesLauncher"] = 0;
+        };
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+
+        var tracker = new ProcessTracker(provider, _logger)
+        {
+            LauncherRestartWatch = TimeSpan.FromMilliseconds(600),
+            LauncherRestartSettle = TimeSpan.FromMilliseconds(100)
+        };
+
+        int exitCode = await RunEpicGameToItsEnd(provider, tracker);
+
+        Assert.Equal(0, exitCode);
+        Assert.Equal(1, provider.CloseLauncherCallCount);
+        // The 600 ms the game ran, and then the 600 ms of waiting for the launcher.
+        Assert.True(waited.ElapsedMilliseconds >= 1100, $"Ended after {waited.ElapsedMilliseconds} ms, without waiting for the launcher.");
+    }
+
+    [Fact]
+    public async Task RunAsync_LauncherStillRunningWhenClosed_IsNotWaitedFor()
+    {
+        var provider = new MockProcessProvider();
+        provider.InstanceCounts["EpicGamesLauncher"] = 1;
+        provider.OnCloseLauncher = _ => provider.InstanceCounts["EpicGamesLauncher"] = 0;
+
+        // Long enough to fail the test on time if the wait were to start.
+        var tracker = new ProcessTracker(provider, _logger) { LauncherRestartWatch = TimeSpan.FromSeconds(30) };
+
+        var run = RunEpicGameToItsEnd(provider, tracker);
+        var finished = await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10)));
+
+        Assert.Same(run, finished);
+        Assert.Equal(0, await run);
+        Assert.Equal(1, provider.CloseLauncherCallCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_LauncherNotRunningWhenTheGameEnds_IsNotWaitedFor()
+    {
+        var provider = new MockProcessProvider();
+        var tracker = new ProcessTracker(provider, _logger) { LauncherRestartWatch = TimeSpan.FromSeconds(30) };
+
+        var run = RunEpicGameToItsEnd(provider, tracker);
+        var finished = await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10)));
+
+        Assert.Same(run, finished);
+        Assert.Equal(0, await run);
+        Assert.Equal(1, provider.CloseLauncherCallCount);
     }
 
     [Fact]

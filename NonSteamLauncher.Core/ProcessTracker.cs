@@ -690,6 +690,62 @@ public class ProcessTracker
         _logger = logger;
     }
 
+    /// <summary>
+    /// How long to wait for a launcher that went away by itself to come back, so it can be closed.
+    /// A launcher holds a forced self-update while a game runs and installs it when the game ends:
+    /// it exits, an installer runs, and the installer starts it again. Measured with the Epic
+    /// Games Launcher: 2 s from its exit to its return, the installer taking 1.8 to 2.8 s.
+    /// </summary>
+    public TimeSpan LauncherRestartWatch { get; set; } = TimeSpan.FromSeconds(8);
+
+    /// <summary>What a launcher that has just come back gets to finish its update before it is closed.</summary>
+    public TimeSpan LauncherRestartSettle { get; set; } = TimeSpan.FromSeconds(2);
+
+    private bool IsAnyRunning(string[] processNames)
+    {
+        return processNames.Any(name => _provider.GetRunningInstanceCount(name) > 0);
+    }
+
+    /// <summary>
+    /// The launcher was running when the game ended and was gone, without having been closed, when
+    /// its turn came: it is restarting itself to install an update, and whatever is installing it
+    /// will start it again once this process is no longer there to close it. So wait for it.
+    /// </summary>
+    private async Task CloseRestartedLauncherAsync(string launchCommand, string[] launcherTargets, CancellationToken cancellationToken)
+    {
+        _logger.LogInfo($"The launcher exited by itself after the game, as it does to install an update. Waiting up to {LauncherRestartWatch.TotalSeconds:0.#}s for it to come back...");
+
+        var step = TimeSpan.FromMilliseconds(250);
+        var deadline = DateTime.UtcNow + LauncherRestartWatch;
+        while (!IsAnyRunning(launcherTargets))
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                _logger.LogInfo("The launcher did not come back.");
+                return;
+            }
+
+            await Task.Delay(step, cancellationToken);
+        }
+
+        _logger.LogInfo("The launcher is back. Closing it...");
+
+        // Keep its window out of the way while it finishes what it restarted for.
+        var settled = DateTime.UtcNow + LauncherRestartSettle;
+        do
+        {
+            _provider.MinimizeLauncherWindows(launchCommand);
+            var remaining = settled - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                break;
+
+            await Task.Delay(remaining < step ? remaining : step, cancellationToken);
+        }
+        while (true);
+
+        _provider.CloseLauncherProcesses(launchCommand);
+    }
+
     public async Task<int> RunAsync(Options options, CancellationToken cancellationToken = default)
     {
         // 1. Take initial process snapshot
@@ -719,6 +775,9 @@ public class ProcessTracker
             var launcherTargets = DefaultProcessProvider.GetLauncherProcessNames(options.LaunchCommand);
             if (launcherTargets.Length > 0)
             {
+                // Seen now and gone by the time it is closed means it left by itself: see below.
+                bool launcherWasRunning = IsAnyRunning(launcherTargets);
+
                 // Suppress any launcher window (e.g. EA App popping up on game exit) immediately
                 // and return focus to Steam Big Picture while cloud saves sync.
                 _provider.MinimizeLauncherWindows(options.LaunchCommand);
@@ -742,8 +801,16 @@ public class ProcessTracker
                     }
                 }
 
+                bool launcherLeftByItself = launcherWasRunning && !IsAnyRunning(launcherTargets);
+
                 _logger.LogInfo($"Closing launcher processes associated with '{options.LaunchCommand}'...");
                 _provider.CloseLauncherProcesses(options.LaunchCommand);
+
+                if (launcherLeftByItself)
+                {
+                    await CloseRestartedLauncherAsync(options.LaunchCommand, launcherTargets, cancellationToken);
+                }
+
                 _provider.FocusSteamBigPicture();
             }
             else
