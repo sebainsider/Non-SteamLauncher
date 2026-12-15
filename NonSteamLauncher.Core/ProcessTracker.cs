@@ -422,6 +422,10 @@ public class DefaultProcessProvider : IProcessProvider
                 return false;
 
             BringWindowToForeground(hwnd);
+            GetWindowThreadProcessId(GetForegroundWindow(), out uint foregroundPid);
+            if (!pids.Contains((int)foregroundPid))
+                return false;
+
             _logger.LogInfo($"Brought game window '{processName}' to foreground.");
             return true;
         }
@@ -1087,7 +1091,7 @@ public class ProcessTracker
                      !IsLikelyBootstrapper(primaryProcessName))
             {
                 gameWindowWatchStartedAt ??= DateTime.UtcNow;
-                if (DateTime.UtcNow - gameWindowWatchStartedAt.Value <= TimeSpan.FromSeconds(15))
+                if (DateTime.UtcNow - gameWindowWatchStartedAt.Value <= TimeSpan.FromSeconds(90))
                 {
                     if (_provider.FocusGameWindow(primaryProcessName))
                     {
