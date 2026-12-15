@@ -18,8 +18,6 @@ public interface IProcessProvider
 public class DefaultProcessProvider : IProcessProvider
 {
     private readonly Logger _logger;
-    private uint _startupGamePid;
-    private long _restoreDeadline;
 
     public DefaultProcessProvider(Logger logger)
     {
@@ -28,64 +26,7 @@ public class DefaultProcessProvider : IProcessProvider
 
     public ProcessSnapshot CaptureSnapshot()
     {
-        RestoreMinimizedGameAtStartup();
         return ProcessSnapshot.Capture();
-    }
-
-    private void RestoreMinimizedGameAtStartup()
-    {
-        if (_startupGamePid == 0)
-            return;
-        if (Environment.TickCount64 >= _restoreDeadline)
-        {
-            _startupGamePid = 0;
-            return;
-        }
-
-        var foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero)
-            return;
-        GetWindowThreadProcessId(foreground, out var foregroundPid);
-        if (foregroundPid == _startupGamePid)
-            return;
-        var hwnd = FindBestTopLevelWindowForPids(new HashSet<int> { (int)_startupGamePid });
-        if (hwnd == IntPtr.Zero || !IsIconic(hwnd))
-            return;
-        var source = GetStartupRestoreSource(foreground, foregroundPid);
-        if (source == null || GetForegroundWindow() != foreground)
-            return;
-        BringWindowToForeground(hwnd);
-        if (GetForegroundWindow() == hwnd && !IsIconic(hwnd))
-        {
-            _logger.LogInfo($"Restored minimized startup window (PID {_startupGamePid}) from {source}.");
-            _startupGamePid = 0;
-        }
-    }
-
-    private static string? GetStartupRestoreSource(IntPtr foreground, uint foregroundPid)
-    {
-        var className = new System.Text.StringBuilder(64);
-        GetClassName(foreground, className, className.Capacity);
-        if (className.ToString() is "Progman" or "WorkerW")
-        {
-            GetWindowThreadProcessId(GetShellWindow(), out var shellPid);
-            return foregroundPid == shellPid ? "the desktop" : null;
-        }
-        if (className.ToString() != "SDL_app")
-            return null;
-
-        var title = new System.Text.StringBuilder(256);
-        GetWindowText(foreground, title, title.Capacity);
-        if (!title.ToString().Contains("Big Picture", StringComparison.OrdinalIgnoreCase))
-            return null;
-        try
-        {
-            using var owner = Process.GetProcessById((int)foregroundPid);
-            return owner.ProcessName.Equals("steamwebhelper", StringComparison.OrdinalIgnoreCase)
-                ? "Steam Big Picture" : null;
-        }
-        catch (ArgumentException) { return null; } // Window owner exited during the check.
-        catch (InvalidOperationException) { return null; }
     }
 
     public bool Launch(string commandOrUri)
@@ -481,11 +422,6 @@ public class DefaultProcessProvider : IProcessProvider
                 return false;
 
             BringWindowToForeground(hwnd);
-            if (GetForegroundWindow() != hwnd || IsIconic(hwnd))
-                return false;
-
-            GetWindowThreadProcessId(hwnd, out _startupGamePid);
-            _restoreDeadline = Environment.TickCount64 + 45_000;
             _logger.LogInfo($"Brought game window '{processName}' to foreground.");
             return true;
         }
@@ -584,12 +520,6 @@ public class DefaultProcessProvider : IProcessProvider
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetShellWindow();
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int capacity);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -714,12 +644,13 @@ public class DefaultProcessProvider : IProcessProvider
             return;
 
         IntPtr fg = GetForegroundWindow();
+        if (fg == hwnd)
+            return;
+
         if (IsIconic(hwnd))
         {
             ShowWindow(hwnd, SW_RESTORE);
         }
-        if (GetForegroundWindow() == hwnd)
-            return;
 
         uint currentThread = GetCurrentThreadId();
         uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
@@ -1156,7 +1087,7 @@ public class ProcessTracker
                      !IsLikelyBootstrapper(primaryProcessName))
             {
                 gameWindowWatchStartedAt ??= DateTime.UtcNow;
-                if (DateTime.UtcNow - gameWindowWatchStartedAt.Value <= TimeSpan.FromSeconds(90))
+                if (DateTime.UtcNow - gameWindowWatchStartedAt.Value <= TimeSpan.FromSeconds(15))
                 {
                     if (_provider.FocusGameWindow(primaryProcessName))
                     {
