@@ -42,27 +42,50 @@ public class DefaultProcessProvider : IProcessProvider
             return;
         }
 
-        var desktop = GetForegroundWindow();
-        if (desktop == IntPtr.Zero)
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero)
             return;
-        GetWindowThreadProcessId(desktop, out var foregroundPid);
+        GetWindowThreadProcessId(foreground, out var foregroundPid);
         if (foregroundPid == _startupGamePid)
             return;
-        GetWindowThreadProcessId(GetShellWindow(), out var shellPid);
-        var className = new System.Text.StringBuilder(64);
-        GetClassName(desktop, className, className.Capacity);
-        if (foregroundPid != shellPid || className.ToString() is not ("Progman" or "WorkerW"))
-            return;
-
         var hwnd = FindBestTopLevelWindowForPids(new HashSet<int> { (int)_startupGamePid });
-        if (hwnd == IntPtr.Zero || !IsIconic(hwnd) || GetForegroundWindow() != desktop)
+        if (hwnd == IntPtr.Zero || !IsIconic(hwnd))
+            return;
+        var source = GetStartupRestoreSource(foreground, foregroundPid);
+        if (source == null || GetForegroundWindow() != foreground)
             return;
         BringWindowToForeground(hwnd);
         if (GetForegroundWindow() == hwnd && !IsIconic(hwnd))
         {
-            _logger.LogInfo($"Restored minimized startup window (PID {_startupGamePid}) from the desktop.");
+            _logger.LogInfo($"Restored minimized startup window (PID {_startupGamePid}) from {source}.");
             _startupGamePid = 0;
         }
+    }
+
+    private static string? GetStartupRestoreSource(IntPtr foreground, uint foregroundPid)
+    {
+        var className = new System.Text.StringBuilder(64);
+        GetClassName(foreground, className, className.Capacity);
+        if (className.ToString() is "Progman" or "WorkerW")
+        {
+            GetWindowThreadProcessId(GetShellWindow(), out var shellPid);
+            return foregroundPid == shellPid ? "the desktop" : null;
+        }
+        if (className.ToString() != "SDL_app")
+            return null;
+
+        var title = new System.Text.StringBuilder(256);
+        GetWindowText(foreground, title, title.Capacity);
+        if (!title.ToString().Contains("Big Picture", StringComparison.OrdinalIgnoreCase))
+            return null;
+        try
+        {
+            using var owner = Process.GetProcessById((int)foregroundPid);
+            return owner.ProcessName.Equals("steamwebhelper", StringComparison.OrdinalIgnoreCase)
+                ? "Steam Big Picture" : null;
+        }
+        catch (ArgumentException) { return null; } // Window owner exited during the check.
+        catch (InvalidOperationException) { return null; }
     }
 
     public bool Launch(string commandOrUri)
