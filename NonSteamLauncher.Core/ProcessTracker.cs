@@ -18,6 +18,8 @@ public interface IProcessProvider
 public class DefaultProcessProvider : IProcessProvider
 {
     private readonly Logger _logger;
+    private uint _startupGamePid;
+    private long _restoreDeadline;
 
     public DefaultProcessProvider(Logger logger)
     {
@@ -26,7 +28,41 @@ public class DefaultProcessProvider : IProcessProvider
 
     public ProcessSnapshot CaptureSnapshot()
     {
+        RestoreMinimizedGameAtStartup();
         return ProcessSnapshot.Capture();
+    }
+
+    private void RestoreMinimizedGameAtStartup()
+    {
+        if (_startupGamePid == 0)
+            return;
+        if (Environment.TickCount64 >= _restoreDeadline)
+        {
+            _startupGamePid = 0;
+            return;
+        }
+
+        var desktop = GetForegroundWindow();
+        if (desktop == IntPtr.Zero)
+            return;
+        GetWindowThreadProcessId(desktop, out var foregroundPid);
+        if (foregroundPid == _startupGamePid)
+            return;
+        GetWindowThreadProcessId(GetShellWindow(), out var shellPid);
+        var className = new System.Text.StringBuilder(64);
+        GetClassName(desktop, className, className.Capacity);
+        if (foregroundPid != shellPid || className.ToString() is not ("Progman" or "WorkerW"))
+            return;
+
+        var hwnd = FindBestTopLevelWindowForPids(new HashSet<int> { (int)_startupGamePid });
+        if (hwnd == IntPtr.Zero || !IsIconic(hwnd) || GetForegroundWindow() != desktop)
+            return;
+        BringWindowToForeground(hwnd);
+        if (GetForegroundWindow() == hwnd && !IsIconic(hwnd))
+        {
+            _logger.LogInfo($"Restored minimized startup window (PID {_startupGamePid}) from the desktop.");
+            _startupGamePid = 0;
+        }
     }
 
     public bool Launch(string commandOrUri)
@@ -422,10 +458,11 @@ public class DefaultProcessProvider : IProcessProvider
                 return false;
 
             BringWindowToForeground(hwnd);
-            GetWindowThreadProcessId(GetForegroundWindow(), out uint foregroundPid);
-            if (!pids.Contains((int)foregroundPid))
+            if (GetForegroundWindow() != hwnd || IsIconic(hwnd))
                 return false;
 
+            GetWindowThreadProcessId(hwnd, out _startupGamePid);
+            _restoreDeadline = Environment.TickCount64 + 45_000;
             _logger.LogInfo($"Brought game window '{processName}' to foreground.");
             return true;
         }
@@ -524,6 +561,12 @@ public class DefaultProcessProvider : IProcessProvider
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int capacity);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -648,13 +691,12 @@ public class DefaultProcessProvider : IProcessProvider
             return;
 
         IntPtr fg = GetForegroundWindow();
-        if (fg == hwnd)
-            return;
-
         if (IsIconic(hwnd))
         {
             ShowWindow(hwnd, SW_RESTORE);
         }
+        if (GetForegroundWindow() == hwnd)
+            return;
 
         uint currentThread = GetCurrentThreadId();
         uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
