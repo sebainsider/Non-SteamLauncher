@@ -20,6 +20,72 @@ public class SteamSyncManualAndRemovalTests
         public (string? DisplayName, string? InstallLocation) GetUninstallInfo(string subKeyName) => (null, null);
     }
 
+    private sealed class FixedScanner(IReadOnlyList<InstalledGame> games) : IScanner
+    {
+        public string ScannerName => "Test";
+        public IReadOnlyList<InstalledGame> Scan() => games;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Sync_UsesSteamForDirectGamesAndPreservesLauncherArguments(bool selected)
+    {
+        var root = Directory.CreateTempSubdirectory("nsl-launch-");
+        try
+        {
+            string shortcutPath = Path.Combine(root.FullName, "userdata", "12345678", "config", "shortcuts.vdf");
+            var dir = root.CreateSubdirectory("GOG Games").FullName;
+            var wrapper = Path.Combine(root.FullName, "BigPicturePlus.exe");
+            var games = new List<InstalledGame>();
+            foreach (string name in new[] { "Existing", "Fresh", "Custom" })
+            {
+                var exe = Path.Combine(dir, name + ".exe");
+                File.WriteAllText(exe, "");
+                games.Add(new InstalledGame { Title = name, Launcher = "GOG Galaxy", LaunchUri = exe, ExecutablePath = exe });
+            }
+            const string storeUri = "com.epicgames.launcher://apps/Item?action=launch";
+            games.Add(new InstalledGame { Title = "Store", Launcher = "Epic Games", LaunchUri = storeUri });
+            ShortcutsVdfStore.Save(shortcutPath, [
+                new SteamShortcut { AppId = 2147589001, AppName = "Existing", Exe = wrapper,
+                    LaunchOptions = SteamSyncService.BuildLaunchOptions(games[0].LaunchUri), LastPlayTime = 123 },
+                new SteamShortcut { AppId = 2147589002, AppName = "Custom", Exe = games[2].LaunchUri,
+                    LaunchOptions = "--play", StartDir = root.FullName }
+            ]);
+            var options = new Options { SteamPath = root.FullName, WrapperExePath = wrapper, SkipArtwork = true };
+            var service = new SteamSyncService(new GameDetector([new FixedScanner(games)]),
+                new SteamLocator(new FakeRegistry(), new Logger(false)), new Logger(false));
+            var result = selected ? service.SyncSelectedGames(options, games) : service.Sync(options);
+            Assert.True(result.Success);
+            var bytes = File.ReadAllBytes(shortcutPath);
+            var saved = VdfBinaryReader.ReadShortcuts(bytes).ToDictionary(s => s.AppName);
+            Assert.Equal(4, saved.Count);
+            foreach (var game in games.Take(2))
+            {
+                var shortcut = saved[game.Title];
+                Assert.Equal($"\"{game.LaunchUri}\"", shortcut.Exe);
+                Assert.Equal($"\"{dir}\"", shortcut.StartDir);
+                Assert.Empty(shortcut.LaunchOptions);
+            }
+            Assert.Equal(2147589001u, saved["Existing"].AppId);
+            Assert.Equal(123, saved["Existing"].LastPlayTime);
+            Assert.Equal("--play", saved["Custom"].LaunchOptions);
+            Assert.Equal(root.FullName, saved["Custom"].StartDir);
+            Assert.Equal($"\"{wrapper}\"", saved["Store"].Exe);
+            Assert.Equal(SteamSyncService.BuildLaunchOptions(storeUri), saved["Store"].LaunchOptions);
+            Assert.Empty(service.Inspect(options).PendingGames);
+            saved["Store"].LaunchOptions = $"--launch \"{storeUri}\" --timeout 120";
+            ShortcutsVdfStore.Save(shortcutPath, saved.Values.ToList());
+            bytes = File.ReadAllBytes(shortcutPath);
+            Assert.True(service.Sync(options).Success);
+            Assert.Equal(bytes, File.ReadAllBytes(shortcutPath));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void Inspect_DiscoversManualExternalShortcuts_InShortcutsVdf()
     {
