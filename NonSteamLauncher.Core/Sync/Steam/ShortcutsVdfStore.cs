@@ -1,5 +1,8 @@
 namespace NonSteamLauncher.Sync.Steam;
 
+public sealed class ShortcutRevisionConflictException() : IOException(
+    "Steam shortcuts changed while editing. Refresh the library and try again.");
+
 /// <summary>
 /// The only place that reads and writes Steam's <c>shortcuts.vdf</c>.
 ///
@@ -26,102 +29,125 @@ public static class ShortcutsVdfStore
     /// <summary>Number of rotated backups kept next to shortcuts.vdf (.bak, .bak.1 ... .bak.N-1).</summary>
     public const int BackupGenerations = 5;
 
-    /// <summary>
-    /// Loads the shortcuts at <paramref name="shortcutsPath"/>.
-    /// A missing or zero-length file is a valid empty library. Any read or parse error returns
-    /// false, and the caller must not write the file.
-    /// </summary>
-    public static bool TryLoad(string shortcutsPath, out List<SteamShortcut> shortcuts, out string? error)
-    {
-        shortcuts = new List<SteamShortcut>();
-        error = null;
+    /// <summary>Only an absent file can start an empty library. Keep the exact bytes for Save.</summary>
+    public static bool TryLoad(string shortcutsPath, out List<SteamShortcut> shortcuts, out string? error) =>
+        TryLoad(shortcutsPath, out shortcuts, out error, out _);
 
+    public static bool TryLoad(string shortcutsPath, out List<SteamShortcut> shortcuts, out string? error,
+        out byte[]? original)
+    {
+        shortcuts = [];
+        original = null;
+        error = null;
         try
         {
-            if (!File.Exists(shortcutsPath))
-                return true;
-
-            byte[] data = File.ReadAllBytes(shortcutsPath);
-            if (data.Length == 0)
-                return true;
-
-            shortcuts = ReadComplete(data);
+            original = File.ReadAllBytes(shortcutsPath);
+            shortcuts = ReadComplete(original);
+            return true;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
             return true;
         }
         catch (Exception ex)
         {
-            shortcuts = new List<SteamShortcut>();
             error = ex.Message;
             return false;
         }
     }
 
     /// <summary>
-    /// Atomically replaces <paramref name="shortcutsPath"/> with <paramref name="shortcuts"/>,
-    /// rotating backups of the previous content. Throws when the data cannot be written safely;
-    /// in that case the existing file is left untouched.
+    /// The expected revision is the raw file read before editing, or null for creation.
+    /// A stale edit must never replace a newer library, even when both files parse.
     /// </summary>
-    public static void Save(string shortcutsPath, List<SteamShortcut> shortcuts)
+    public static void Save(string shortcutsPath, List<SteamShortcut> shortcuts, byte[]? expected,
+        Action? validateProfile = null)
     {
         ArgumentNullException.ThrowIfNull(shortcuts);
+        var output = VdfBinaryWriter.WriteShortcuts(shortcuts);
+        var roundTrip = ReadComplete(output);
+        if (roundTrip.Count != shortcuts.Count || !VdfBinaryWriter.WriteShortcuts(roundTrip).AsSpan().SequenceEqual(output))
+            throw new InvalidDataException("Refusing to write shortcuts.vdf: the edited library did not round-trip.");
+        if (expected is not null) ReadComplete(expected);
 
-        byte[] output = VdfBinaryWriter.WriteShortcuts(shortcuts);
-
-        // Never put bytes on disk that our own reader cannot load back.
-        List<SteamShortcut> roundTrip = VdfBinaryReader.ReadShortcuts(output);
-        if (roundTrip.Count != shortcuts.Count)
-        {
-            throw new InvalidDataException(
-                $"Refusing to write shortcuts.vdf: {shortcuts.Count} shortcut(s) serialized but {roundTrip.Count} read back.");
-        }
-
-        string? directory = Path.GetDirectoryName(shortcutsPath);
-        if (!string.IsNullOrEmpty(directory))
-            Directory.CreateDirectory(directory);
-
-        if (File.Exists(shortcutsPath))
-        {
-            byte[] current = File.ReadAllBytes(shortcutsPath);
-            if (current.AsSpan().SequenceEqual(output))
-                return;
-
-            RotateBackups(shortcutsPath, current);
-        }
-
-        string tempPath = shortcutsPath + ".tmp";
+        var directory = Path.GetDirectoryName(shortcutsPath);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        string unique = shortcutsPath + "." + Guid.NewGuid().ToString("N");
+        string temp = unique + ".tmp";
         try
         {
-            using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                stream.Write(output, 0, output.Length);
+                stream.Write(output);
                 stream.Flush(flushToDisk: true);
             }
 
-            File.Move(tempPath, shortcutsPath, overwrite: true);
+            if (!Matches(temp, output)) throw new IOException("Could not verify the temporary shortcuts file.");
+            // Serialize cooperating writers across processes. Steam itself can still
+            // replace the file, so capture the exact displaced version atomically.
+            using var writer = AcquireWriter(shortcutsPath);
+            validateProfile?.Invoke();
+            if (expected is null)
+            {
+                try { File.Move(temp, shortcutsPath, overwrite: false); }
+                catch (IOException) when (File.Exists(shortcutsPath)) { throw new ShortcutRevisionConflictException(); }
+            }
+            else
+            {
+                if (!Matches(shortcutsPath, expected)) throw new ShortcutRevisionConflictException();
+                if (output.AsSpan().SequenceEqual(expected)) return;
+
+                var displaced = unique + ".previous";
+                try { File.Replace(temp, shortcutsPath, displaced); }
+                catch (FileNotFoundException) { throw new ShortcutRevisionConflictException(); }
+                if (!Matches(displaced, expected))
+                {
+                    // Steam won the final race. Restore its file only while our output
+                    // is still current. Preserve any additional editor's bytes for recovery.
+                    if (Matches(shortcutsPath, output))
+                    {
+                        var recovery = unique + ".recovery";
+                        File.Replace(displaced, shortcutsPath, recovery);
+                        if (Matches(recovery, output)) File.Delete(recovery);
+                    }
+                    throw new ShortcutRevisionConflictException();
+                }
+
+                RotateBackups(shortcutsPath, displaced);
+            }
+
+            if (!Matches(shortcutsPath, output)) throw new ShortcutRevisionConflictException();
         }
         finally
         {
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            try { File.Delete(temp); } catch { }
         }
+    }
+
+    private static FileStream AcquireWriter(string path)
+    {
+        try
+        {
+            return new FileStream(path + ".bpp-write-lock", FileMode.CreateNew, FileAccess.ReadWrite,
+                FileShare.None, 1, FileOptions.DeleteOnClose);
+        }
+        catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 or 80 or 183 or 17)
+        {
+            throw new ShortcutRevisionConflictException();
+        }
+    }
+
+    private static bool Matches(string path, byte[] expected)
+    {
+        try { return File.ReadAllBytes(path).AsSpan().SequenceEqual(expected); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
     }
 
     public static string BackupPath(string shortcutsPath, int generation) =>
         generation <= 0 ? shortcutsPath + ".bak" : $"{shortcutsPath}.bak.{generation}";
 
-    private static void RotateBackups(string shortcutsPath, byte[] current)
+    private static void RotateBackups(string shortcutsPath, string displaced)
     {
-        // Only a readable file is worth keeping: backing up a corrupt one would push good
-        // generations out of the rotation.
-        try
-        {
-            if (current.Length > 0)
-                _ = VdfBinaryReader.ReadShortcuts(current);
-        }
-        catch
-        {
-            return;
-        }
-
         try
         {
             for (int generation = BackupGenerations - 1; generation >= 1; generation--)
@@ -132,11 +158,11 @@ public static class ShortcutsVdfStore
                     File.Move(newer, older, overwrite: true);
             }
 
-            File.WriteAllBytes(BackupPath(shortcutsPath, 0), current);
+            File.Move(displaced, BackupPath(shortcutsPath, 0), overwrite: true);
         }
         catch
         {
-            // A failed backup must not block the user's change; the write itself is still atomic.
+            // Keep the unique .previous file if the usual backup name is locked.
         }
     }
 }

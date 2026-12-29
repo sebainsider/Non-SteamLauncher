@@ -93,8 +93,8 @@ NonSteamLauncher.exe "com.epicgames.launcher://apps/Item?action=launch" --close-
 | `--dry-run` | | Simula la sincronización sin escribir en disco. |
 | `--launch` | `-l` | URI, comando o ejecutable a iniciar y monitorear. |
 | `--process` | `-p` | Nombre exacto del proceso a rastrear (omite la autodetección). |
-| `--close-launcher`| `-c` | Cierra el cliente de la tienda (Epic, EA, Ubisoft, etc.) al salir del juego. |
-| `--disable-overlay`| `-o` | Cierra procesos de overlay invasivos (ej. `EOSOverlayRenderer`). |
+| `--close-launcher`| `-c` | Cierra el cliente y sus auxiliares si se puede verificar que arrancaron con esta partida. Los clientes abiertos previamente quedan intactos. |
+| `--disable-overlay`| `-o` | Desactiva los procesos reconocidos del overlay de EOS vinculados con esta partida. |
 | `--sync-delay` | `-d`, `-s` | Segundos a esperar tras salir del juego antes de cerrar el launcher (para guardado en nube). |
 | `--help` | `-h`, `/?` | Muestra la ayuda de uso. |
 

@@ -56,11 +56,9 @@ public class GameDetector
 
         foreach (var game in games)
         {
-            string key = NormalizeTitle(game.Title);
-            if (string.IsNullOrEmpty(key))
-            {
-                key = game.LaunchUri;
-            }
+            // A desktop shortcut and a store scan may describe the same product.
+            // Never copy the executable or icon from a different game with the same title.
+            string key = Steam.ShortcutIdentity.Key(game);
 
             if (map.TryGetValue(key, out var existing))
             {

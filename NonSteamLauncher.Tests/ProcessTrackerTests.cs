@@ -21,43 +21,70 @@ public class MockProcessProvider : IProcessProvider
     public bool MinimizeLauncherWindowsCalled { get; set; }
     public bool FocusSteamBigPictureCalled { get; set; }
 
-    private int _snapshotIndex = 0;
+    private int _snapshotIndex;
+    public int? SessionId => 1;
+    public ProcessIdentity? LaunchedProcess { get; set; }
+    public Dictionary<int, ProcessIdentity> Identities { get; } = [];
+    public ProcessIdentity? Identify(int pid) => Identities.GetValueOrDefault(pid);
+    public bool InCurrentSession(int pid) => Identify(pid) is not { } process || process.SessionId == SessionId;
+    public List<(ProcessIdentity Process, LaunchProcessAction Action)> Actions { get; } = [];
+    public int SnapshotCount { get; private set; }
+    public int CountCalls { get; private set; }
 
     public ProcessSnapshot CaptureSnapshot()
     {
+        SnapshotCount++;
         if (SnapshotsToReturn.Count > 0)
         {
-            var snapshot = SnapshotsToReturn[Math.Min(_snapshotIndex, SnapshotsToReturn.Count - 1)];
-            _snapshotIndex++;
-
-            var filtered = snapshot.Processes
-                .Where(kvp => !InstanceCounts.TryGetValue(kvp.Value, out var count) || count > 0)
-                .Select(kvp => new ProcessInfo(kvp.Key, kvp.Value))
-                .ToList();
-
-            return new ProcessSnapshot(filtered);
+            var snapshot = SnapshotsToReturn[Math.Min(_snapshotIndex++, SnapshotsToReturn.Count - 1)];
+            return new ProcessSnapshot(snapshot.Entries.Values
+                .Where(p => !InstanceCounts.TryGetValue(p.ProcessName, out var count) || count > 0));
         }
 
+        if (LastLaunchedCommand == null) return new([]);
         int pid = 100;
         var procs = new List<ProcessInfo>();
         foreach (var (name, count) in InstanceCounts)
         {
             for (int i = 0; i < count; i++)
             {
-                procs.Add(new ProcessInfo(pid++, name));
+                int id = name switch
+                {
+                    "EpicGamesLauncher" => Restarted ? 22 : 20,
+                    "EpicGamesLauncherUpdate" => 21,
+                    "EOSOverlayRenderer" => 23,
+                    _ => pid++
+                };
+                procs.Add(new ProcessInfo(id, name, id == 22 ? 21 : 20));
+                Identities.TryAdd(id, new(id, 1, id, $@"C:\Store\{name}.exe"));
             }
         }
         return new ProcessSnapshot(procs);
     }
 
+    public bool Restarted { get; set; }
     public bool Launch(string commandOrUri)
     {
         LastLaunchedCommand = commandOrUri;
+        if (InstanceCounts.ContainsKey("EpicGamesLauncher"))
+            LaunchedProcess = new(20, 1, 20, @"C:\Store\EpicGamesLauncher.exe");
         return LaunchResult;
+    }
+
+    public void ApplyToProcess(ProcessIdentity process, LaunchProcessAction action)
+    {
+        Actions.Add((process, action));
+        switch (action)
+        {
+            case LaunchProcessAction.Minimize: MinimizeLauncherWindows(LastLaunchedCommand!); break;
+            case LaunchProcessAction.CloseLauncher: CloseLauncherProcesses(LastLaunchedCommand!); break;
+            case LaunchProcessAction.DisableOverlay: KillOverlayProcesses(); break;
+        }
     }
 
     public int GetRunningInstanceCount(string processName)
     {
+        CountCalls++;
         if (InstanceCounts.TryGetValue(processName, out var count))
         {
             return count;
@@ -258,6 +285,7 @@ public class ProcessTrackerTests
         var provider = new MockProcessProvider();
         provider.InstanceCounts["AlanWake2"] = 1;
 
+        provider.InstanceCounts["EpicGamesLauncher"] = 1;
         var tracker = new ProcessTracker(provider, _logger);
         var options = new Options
         {
@@ -312,26 +340,21 @@ public class ProcessTrackerTests
         // when its turn to be closed comes, and started again by its installer a moment later.
         var provider = new MockProcessProvider();
         provider.InstanceCounts["EpicGamesLauncher"] = 1;
+        provider.InstanceCounts["EpicGamesLauncherUpdate"] = 1;
         provider.OnMinimizeLauncherWindows = () =>
         {
-            if (GameHasEnded(provider) && provider.CloseLauncherCallCount == 0)
-                provider.InstanceCounts["EpicGamesLauncher"] = 0;
-        };
-        provider.OnCloseLauncher = call =>
-        {
-            if (call == 1)
+            if (GameHasEnded(provider) && !provider.Restarted)
             {
+                provider.InstanceCounts["EpicGamesLauncher"] = 0;
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(400);
+                    provider.Restarted = true;
                     provider.InstanceCounts["EpicGamesLauncher"] = 1;
                 });
             }
-            else
-            {
-                provider.InstanceCounts["EpicGamesLauncher"] = 0;
-            }
         };
+        provider.OnCloseLauncher = _ => provider.InstanceCounts["EpicGamesLauncher"] = 0;
 
         var tracker = new ProcessTracker(provider, _logger)
         {
@@ -342,7 +365,8 @@ public class ProcessTrackerTests
         int exitCode = await RunEpicGameToItsEnd(provider, tracker);
 
         Assert.Equal(0, exitCode);
-        Assert.Equal(2, provider.CloseLauncherCallCount);
+        Assert.Equal(1, provider.CloseLauncherCallCount);
+        Assert.Equal(22, Assert.Single(provider.Actions, a => a.Action == LaunchProcessAction.CloseLauncher).Process.Id);
         Assert.Equal(0, provider.InstanceCounts["EpicGamesLauncher"]);
     }
 
@@ -367,7 +391,7 @@ public class ProcessTrackerTests
         int exitCode = await RunEpicGameToItsEnd(provider, tracker);
 
         Assert.Equal(0, exitCode);
-        Assert.Equal(1, provider.CloseLauncherCallCount);
+        Assert.Equal(0, provider.CloseLauncherCallCount);
         // The 600 ms the game ran, and then the 600 ms of waiting for the launcher.
         Assert.True(waited.ElapsedMilliseconds >= 1100, $"Ended after {waited.ElapsedMilliseconds} ms, without waiting for the launcher.");
     }
@@ -401,7 +425,7 @@ public class ProcessTrackerTests
 
         Assert.Same(run, finished);
         Assert.Equal(0, await run);
-        Assert.Equal(1, provider.CloseLauncherCallCount);
+        Assert.Equal(0, provider.CloseLauncherCallCount);
     }
 
     [Fact]
@@ -473,6 +497,8 @@ public class ProcessTrackerTests
         var provider = new MockProcessProvider();
         provider.InstanceCounts["AlanWake2"] = 1;
 
+        provider.InstanceCounts["EpicGamesLauncher"] = 1;
+        provider.InstanceCounts["EOSOverlayRenderer"] = 1;
         var tracker = new ProcessTracker(provider, _logger);
         var options = new Options
         {
@@ -491,6 +517,8 @@ public class ProcessTrackerTests
 
         Assert.Equal(0, exitCode);
         Assert.True(provider.KillOverlayCalled);
+        Assert.Equal(0, provider.CountCalls);
+        Assert.Equal(4, provider.SnapshotCount); // before, running, exited, transition recheck
     }
 
     [Fact]
@@ -611,7 +639,7 @@ public class ProcessTrackerTests
     }
 
     [Fact]
-    public async Task RunAsync_EpicUri_ExitsAndClosesLauncher_WhenUnrelatedProcessesStartDuringSession()
+    public async Task RunAsync_EpicUri_PropagatesFocusWithoutClosingAnExistingLauncher()
     {
         var provider = new MockProcessProvider();
 
@@ -674,8 +702,9 @@ public class ProcessTrackerTests
         int exitCode = await trackerTask;
 
         Assert.Equal(0, exitCode);
-        Assert.True(provider.CloseLauncherCalled);
-        Assert.Equal(options.LaunchCommand, provider.CloseLauncherCommandPassed);
+        Assert.False(provider.CloseLauncherCalled);
+        Assert.False(provider.MinimizeLauncherWindowsCalled);
+        Assert.True(provider.FocusSteamBigPictureCalled);
     }
 
     [Theory]
@@ -730,7 +759,10 @@ public class ProcessTrackerTests
             string exePath = Path.Combine(tempDir, "UnravelTwo.exe");
             File.WriteAllBytes(exePath, Array.Empty<byte>());
 
-            var provider = new MockProcessProvider();
+            var provider = new MockProcessProvider { LaunchedProcess = new(100, 1, 100, exePath) };
+            provider.Identities[100] = provider.LaunchedProcess;
+            provider.Identities[200] = new(200, 1, 200, @"C:\EA\EADesktop.exe");
+            provider.Identities[201] = new(201, 1, 201, @"C:\EA\EACefSubProcess.exe");
 
             var initialProcs = new List<ProcessInfo>
             {
@@ -742,24 +774,24 @@ public class ProcessTrackerTests
             {
                 new(10, "system"),
                 new(100, "UnravelTwo"),
-                new(200, "EADesktop"),
-                new(201, "EACefSubProcess")
+                new(200, "EADesktop", 100),
+                new(201, "EACefSubProcess", 200)
             };
 
             // 2. Stub exits while EADesktop prepares the real game launch
             var handoffInProgressProcs = new List<ProcessInfo>
             {
                 new(10, "system"),
-                new(200, "EADesktop"),
-                new(201, "EACefSubProcess")
+                new(200, "EADesktop", 100),
+                new(201, "EACefSubProcess", 200)
             };
 
             // 3. EADesktop relaunches the real UnravelTwo.exe (new PID 300)
             var realGameRunningProcs = new List<ProcessInfo>
             {
                 new(10, "system"),
-                new(200, "EADesktop"),
-                new(201, "EACefSubProcess"),
+                new(200, "EADesktop", 100),
+                new(201, "EACefSubProcess", 200),
                 new(300, "UnravelTwo")
             };
 
@@ -767,8 +799,8 @@ public class ProcessTrackerTests
             var realGameExitedProcs = new List<ProcessInfo>
             {
                 new(10, "system"),
-                new(200, "EADesktop"),
-                new(201, "EACefSubProcess")
+                new(200, "EADesktop", 100),
+                new(201, "EACefSubProcess", 200)
             };
 
             provider.SnapshotsToReturn = new List<ProcessSnapshot>

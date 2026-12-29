@@ -34,8 +34,8 @@ public class SteamSyncManualAndRemovalTests
         {
             uint active = 42;
             string Vdf(uint id) => Path.Combine(root.FullName, "userdata", id.ToString(), "config", "shortcuts.vdf");
-            ShortcutsVdfStore.Save(Vdf(42), []);
-            ShortcutsVdfStore.Save(Vdf(99), [new SteamShortcut { AppId = 10, AppName = "Private" }]);
+            ShortcutsVdfStore.Save(Vdf(42), [], expected: null);
+            ShortcutsVdfStore.Save(Vdf(99), [new SteamShortcut { AppId = 10, AppName = "Private" }], expected: null);
             var untouched = File.ReadAllBytes(Vdf(99));
             var game = new InstalledGame { Title = "Example", Launcher = "GOG Galaxy", LaunchUri = "goggalaxy://example" };
             var options = new Options { SteamPath = root.FullName, SkipArtwork = true, WrapperExePath = Path.Combine(root.FullName, "Wrapper.exe") };
@@ -83,7 +83,7 @@ public class SteamSyncManualAndRemovalTests
                     LaunchOptions = SteamSyncService.BuildLaunchOptions(games[0].LaunchUri), LastPlayTime = 123 },
                 new SteamShortcut { AppId = 2147589002, AppName = "Custom", Exe = games[2].LaunchUri,
                     LaunchOptions = "--play", StartDir = root.FullName }
-            ]);
+            ], expected: null);
             var options = new Options { SteamPath = root.FullName, WrapperExePath = wrapper, SkipArtwork = true };
             var service = new SteamSyncService(new GameDetector([new FixedScanner(games)]),
                 new SteamLocator(new FakeRegistry(), new Logger(false)), new Logger(false));
@@ -107,7 +107,7 @@ public class SteamSyncManualAndRemovalTests
             Assert.Equal(SteamSyncService.BuildLaunchOptions(storeUri), saved["Store"].LaunchOptions);
             Assert.Empty(service.Inspect(options).PendingGames);
             saved["Store"].LaunchOptions = $"--launch \"{storeUri}\" --timeout 120";
-            ShortcutsVdfStore.Save(shortcutPath, saved.Values.ToList());
+            ShortcutsVdfStore.Save(shortcutPath, saved.Values.ToList(), bytes);
             bytes = File.ReadAllBytes(shortcutPath);
             Assert.True(service.Sync(options).Success);
             Assert.Equal(bytes, File.ReadAllBytes(shortcutPath));

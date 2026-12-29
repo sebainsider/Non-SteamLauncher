@@ -93,8 +93,8 @@ NonSteamLauncher.exe "com.epicgames.launcher://apps/Item?action=launch" --close-
 | `--dry-run` | | Simulates sync without modifying disk files. |
 | `--launch` | `-l` | Launcher URI, command line, or executable path to start and track. |
 | `--process` | `-p` | Explicit process name to track (bypasses auto-detection). |
-| `--close-launcher`| `-c` | Closes the third-party launcher client when the game exits. |
-| `--disable-overlay`| `-o` | Terminates invasive third-party overlays (e.g. `EOSOverlayRenderer`). |
+| `--close-launcher`| `-c` | Closes a launcher and its helpers only when they can be traced to this launch. Existing clients stay open. |
+| `--disable-overlay`| `-o` | Disables recognized EOS overlay processes belonging to this launch. |
 | `--sync-delay` | `-d`, `-s` | Seconds to wait after the game exits before closing launcher (allows cloud sync). |
 | `--help` | `-h`, `/?` | Shows usage instructions. |
 

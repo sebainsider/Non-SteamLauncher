@@ -7,9 +7,17 @@ public interface IProcessProvider
 {
     ProcessSnapshot CaptureSnapshot();
     bool Launch(string commandOrUri);
-    int GetRunningInstanceCount(string processName);
-    void CloseLauncherProcesses(string launchCommand);
-    void KillOverlayProcesses();
+    int? SessionId => null;
+    ProcessIdentity? LaunchedProcess => null;
+    ProcessIdentity? Identify(int pid) => null;
+    bool InCurrentSession(int pid) => true;
+    void ApplyToProcess(ProcessIdentity process, LaunchProcessAction action) { }
+    bool FocusGameWindow(ProcessInfo game) => FocusGameWindow(game.ProcessName);
+
+    // Compatibility for external providers. Tracking never dispatches name-only actions.
+    int GetRunningInstanceCount(string processName) => 0;
+    void CloseLauncherProcesses(string launchCommand) { }
+    void KillOverlayProcesses() { }
     bool FocusGameWindow(string processName) => false;
     void MinimizeLauncherWindows(string launchCommand) { }
     void FocusSteamBigPicture() { }
@@ -19,15 +27,21 @@ public class DefaultProcessProvider : IProcessProvider
 {
     private readonly Logger _logger;
 
+    public int? SessionId { get; }
+    public ProcessIdentity? LaunchedProcess { get; private set; }
+    public ProcessIdentity? Identify(int pid) => NativeProcess.Inspect(pid);
+    public bool InCurrentSession(int pid) => !OperatingSystem.IsWindows() ||
+        (NativeProcess.ProcessIdToSessionId(pid, out var session) && session == SessionId);
+
     public DefaultProcessProvider(Logger logger)
     {
         _logger = logger;
+        if (OperatingSystem.IsWindows() && NativeProcess.ProcessIdToSessionId(Environment.ProcessId, out var session))
+            SessionId = session;
     }
 
-    public ProcessSnapshot CaptureSnapshot()
-    {
-        return ProcessSnapshot.Capture();
-    }
+    private ProcessSnapshot? _latest;
+    public ProcessSnapshot CaptureSnapshot() => _latest = ProcessSnapshot.Capture();
 
     public bool Launch(string commandOrUri)
     {
@@ -35,12 +49,7 @@ public class DefaultProcessProvider : IProcessProvider
         {
             string cleanCommand = commandOrUri.Trim('"', '\'');
 
-            // Pre-launch check: If Epic launcher is being invoked, clean up any orphaned/zombie helpers
-            if (cleanCommand.Contains("epic", StringComparison.OrdinalIgnoreCase))
-            {
-                CleanOrphanedEpicHelpers();
-            }
-
+            LaunchedProcess = null;
             _logger.LogInfo($"Launching: '{cleanCommand}'");
 
             var startInfo = new ProcessStartInfo
@@ -81,6 +90,13 @@ public class DefaultProcessProvider : IProcessProvider
             }
 
             using var proc = Process.Start(startInfo);
+            // A protocol handler can reuse an existing client and return no process.
+            // A failed identity lookup must never launch the command a second time.
+            if (proc != null)
+            {
+                try { if (!proc.HasExited) LaunchedProcess = Identify(proc.Id); }
+                catch (Exception ex) { _logger.LogDebug($"Could not verify launcher identity: {ex.Message}"); }
+            }
             return true;
         }
         catch (Exception ex)
@@ -113,200 +129,24 @@ public class DefaultProcessProvider : IProcessProvider
         }
     }
 
-    private void CleanOrphanedEpicHelpers()
+    public void ApplyToProcess(ProcessIdentity process, LaunchProcessAction action)
     {
+        if (process.SessionId != SessionId) return;
         try
         {
-            var mainProcs = Process.GetProcessesByName("EpicGamesLauncher");
-            bool isMainRunning = mainProcs.Length > 0;
-            foreach (var m in mainProcs) { m.Dispose(); }
-
-            // If main launcher is NOT running, but background helper/service is running, clean them up
-            if (!isMainRunning)
-            {
-                var helpers = new[]
+            if (!NativeProcess.Apply(process, action, pid =>
                 {
-                    "EpicWebHelper",
-                    "EpicOnlineServicesHost",
-                    "EOSOverlayRenderer",
-                    "EOSOverlayRenderer-Win64-Shipping",
-                    "EOSOverlayRenderer-Win32-Shipping",
-                    "EpicGamesLauncherUpdate",
-                    "EpicGamesLauncherMigrate"
-                };
-                foreach (var h in helpers)
-                {
-                    var procs = Process.GetProcessesByName(h);
-                    if (procs.Length > 0)
+                    foreach (var hwnd in FindVisibleTopLevelWindowsForPids([pid]))
                     {
-                        _logger.LogDebug($"Cleaning up orphaned helper '{h}' before launch...");
-                        foreach (var p in procs)
-                        {
-                            try { p.Kill(entireProcessTree: true); } catch { }
-                            finally { p.Dispose(); }
-                        }
-                        ForceKillProcessTreeWindows(h);
+                        GetWindowThreadProcessId(hwnd, out var owner);
+                        if (owner == pid) ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
                     }
-                }
-            }
+                }))
+                _logger.LogDebug($"Skipped {action} for {process.Name} (PID {process.Id}): process changed or inaccessible.");
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore pre-launch clean errors
-        }
-    }
-
-    public int GetRunningInstanceCount(string processName)
-    {
-        try
-        {
-            var processes = Process.GetProcessesByName(processName);
-            int count = processes.Length;
-
-            foreach (var p in processes)
-            {
-                p.Dispose();
-            }
-
-            return count;
-        }
-        catch
-        {
-            return 0;
-        }
-    }
-
-    public void CloseLauncherProcesses(string launchCommand)
-    {
-        var targetProcesses = GetLauncherProcessNames(launchCommand);
-        if (targetProcesses.Length == 0)
-            return;
-
-        // Multi-pass cleanup: launchers like Epic Preview (-installer-session-id) or EA Desktop
-        // can respawn a helper or main process 0.5-1s after initial termination.
-        const int maxPasses = 3;
-        for (int pass = 0; pass < maxPasses; pass++)
-        {
-            bool killedAny = false;
-
-            foreach (var procName in targetProcesses)
-            {
-                try
-                {
-                    var processes = Process.GetProcessesByName(procName);
-                    if (processes.Length == 0)
-                        continue;
-
-                    killedAny = true;
-                    foreach (var p in processes)
-                    {
-                        try
-                        {
-                            _logger.LogInfo($"Terminating launcher process '{p.ProcessName}' (PID: {p.Id})...");
-                            p.Kill(entireProcessTree: true);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogDebug($"Could not terminate process '{procName}' via Process.Kill (PID: {p.Id}): {ex.Message}");
-                        }
-                        finally
-                        {
-                            p.Dispose();
-                        }
-                    }
-
-                    // Reinforce on Windows with taskkill to eliminate zombie process trees
-                    ForceKillProcessTreeWindows(procName);
-                }
-                catch
-                {
-                    // Ignore process enum errors
-                }
-            }
-
-            // Always do one follow-up verification pass after a short delay to catch delayed respawns
-            if (pass < maxPasses - 1 && (pass == 0 || killedAny))
-            {
-                Thread.Sleep(750);
-                continue;
-            }
-
-            if (!killedAny)
-                break;
-        }
-    }
-
-    private static readonly string[] OverlayProcessPrefixes = new[]
-    {
-        "EOSOverlayRenderer"
-    };
-
-    private readonly HashSet<int> _terminatedOverlayPids = new();
-
-    public void KillOverlayProcesses()
-    {
-        try
-        {
-            var processes = Process.GetProcesses();
-            foreach (var p in processes)
-            {
-                try
-                {
-                    string pName = p.ProcessName;
-                    if (OverlayProcessPrefixes.Any(prefix => pName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        if (_terminatedOverlayPids.Add(p.Id))
-                        {
-                            _logger.LogInfo($"Disabling overlay process: '{pName}' (PID: {p.Id})...");
-                        }
-                        try
-                        {
-                            p.Kill(entireProcessTree: true);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogDebug($"Could not kill overlay process '{pName}' (PID: {p.Id}): {ex.Message}");
-                        }
-
-                        ForceKillProcessTreeWindows(pName);
-                    }
-                }
-                catch
-                {
-                    // Ignore individual process errors
-                }
-                finally
-                {
-                    p.Dispose();
-                }
-            }
-        }
-        catch
-        {
-            // Ignore process enum errors
-        }
-    }
-
-    private void ForceKillProcessTreeWindows(string procName)
-    {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            return;
-
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "taskkill",
-                Arguments = $"/F /T /IM \"{procName}.exe\"",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            };
-            using var proc = Process.Start(psi);
-            proc?.WaitForExit(2000);
-        }
-        catch
-        {
-            // Ignore if taskkill fails or is not available
+            _logger.LogDebug($"Skipped {action} for {process.Name} (PID {process.Id}): {ex.Message}");
         }
     }
 
@@ -401,69 +241,20 @@ public class DefaultProcessProvider : IProcessProvider
         return Array.Empty<string>();
     }
 
-    public bool FocusGameWindow(string processName)
+    public bool FocusGameWindow(ProcessInfo game)
     {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || string.IsNullOrWhiteSpace(processName))
-            return false;
-
+        if (!OperatingSystem.IsWindows() || !InCurrentSession(game.Id)) return false;
         try
         {
-            var pids = Process.GetProcessesByName(processName).Select(p =>
-            {
-                try { return p.Id; }
-                finally { p.Dispose(); }
-            }).ToHashSet();
-
-            if (pids.Count == 0)
-                return false;
-
-            var hwnd = FindBestTopLevelWindowForPids(pids);
-            if (hwnd == IntPtr.Zero)
-                return false;
-
+            var hwnd = FindBestTopLevelWindowForPids([game.Id]);
+            if (hwnd == IntPtr.Zero) return false;
+            GetWindowThreadProcessId(hwnd, out var owner);
+            if (owner != game.Id) return false;
             BringWindowToForeground(hwnd);
-            _logger.LogInfo($"Brought game window '{processName}' to foreground.");
+            _logger.LogInfo($"Brought game window '{game.ProcessName}' to foreground.");
             return true;
         }
-        catch
-        {
-            return false;
-        }
-    }
-
-    public void MinimizeLauncherWindows(string launchCommand)
-    {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            return;
-
-        var targetProcesses = GetLauncherProcessNames(launchCommand);
-        if (targetProcesses.Length == 0)
-            return;
-
-        try
-        {
-            var pids = new HashSet<int>();
-            foreach (var procName in targetProcesses)
-            {
-                foreach (var p in Process.GetProcessesByName(procName))
-                {
-                    try { pids.Add(p.Id); }
-                    finally { p.Dispose(); }
-                }
-            }
-
-            if (pids.Count == 0)
-                return;
-
-            foreach (var hwnd in FindVisibleTopLevelWindowsForPids(pids))
-            {
-                ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
-            }
-        }
-        catch
-        {
-            // Ignore window enumeration errors
-        }
+        catch { return false; }
     }
 
     public void FocusSteamBigPicture()
@@ -473,15 +264,11 @@ public class DefaultProcessProvider : IProcessProvider
 
         try
         {
-            var pids = new HashSet<int>();
-            foreach (var procName in new[] { "steamwebhelper", "steam" })
-            {
-                foreach (var p in Process.GetProcessesByName(procName))
-                {
-                    try { pids.Add(p.Id); }
-                    finally { p.Dispose(); }
-                }
-            }
+            var pids = (_latest ?? CaptureSnapshot()).Entries.Values
+                .Where(p => p.ProcessName.Equals("steam", StringComparison.OrdinalIgnoreCase) ||
+                    p.ProcessName.Equals("steamwebhelper", StringComparison.OrdinalIgnoreCase))
+                .Where(p => InCurrentSession(p.Id))
+                .Select(p => p.Id).ToHashSet();
 
             if (pids.Count == 0)
                 return;
@@ -701,49 +488,26 @@ public class ProcessTracker
     /// <summary>What a launcher that has just come back gets to finish its update before it is closed.</summary>
     public TimeSpan LauncherRestartSettle { get; set; } = TimeSpan.FromSeconds(2);
 
-    private bool IsAnyRunning(string[] processNames)
+    private async Task CloseRestartedLauncherAsync(LaunchProcesses session, CancellationToken ct)
     {
-        return processNames.Any(name => _provider.GetRunningInstanceCount(name) > 0);
-    }
-
-    /// <summary>
-    /// The launcher was running when the game ended and was gone, without having been closed, when
-    /// its turn came: it is restarting itself to install an update, and whatever is installing it
-    /// will start it again once this process is no longer there to close it. So wait for it.
-    /// </summary>
-    private async Task CloseRestartedLauncherAsync(string launchCommand, string[] launcherTargets, CancellationToken cancellationToken)
-    {
-        _logger.LogInfo($"The launcher exited by itself after the game, as it does to install an update. Waiting up to {LauncherRestartWatch.TotalSeconds:0.#}s for it to come back...");
-
-        var step = TimeSpan.FromMilliseconds(250);
-        var deadline = DateTime.UtcNow + LauncherRestartWatch;
-        while (!IsAnyRunning(launcherTargets))
+        var watch = Stopwatch.StartNew();
+        while (!session.HasLauncher)
         {
-            if (DateTime.UtcNow >= deadline)
-            {
-                _logger.LogInfo("The launcher did not come back.");
-                return;
-            }
-
-            await Task.Delay(step, cancellationToken);
+            if (watch.Elapsed >= LauncherRestartWatch) return;
+            await Task.Delay(250, ct);
+            session.Observe(_provider.CaptureSnapshot());
         }
 
-        _logger.LogInfo("The launcher is back. Closing it...");
-
-        // Keep its window out of the way while it finishes what it restarted for.
-        var settled = DateTime.UtcNow + LauncherRestartSettle;
-        do
+        // The updater may have started a new client. Leave the updater itself untouched.
+        watch.Restart();
+        while (watch.Elapsed < LauncherRestartSettle && session.HasLauncher)
         {
-            _provider.MinimizeLauncherWindows(launchCommand);
-            var remaining = settled - DateTime.UtcNow;
-            if (remaining <= TimeSpan.Zero)
-                break;
-
-            await Task.Delay(remaining < step ? remaining : step, cancellationToken);
+            session.Minimize();
+            await Task.Delay(250, ct);
+            session.Observe(_provider.CaptureSnapshot());
         }
-        while (true);
-
-        _provider.CloseLauncherProcesses(launchCommand);
+        ct.ThrowIfCancellationRequested();
+        session.Close();
     }
 
     public async Task<int> RunAsync(Options options, CancellationToken cancellationToken = default)
@@ -751,7 +515,7 @@ public class ProcessTracker
         // 1. Take initial process snapshot
         _logger.LogDebug("Capturing initial process snapshot...");
         var initialSnapshot = _provider.CaptureSnapshot();
-        _logger.LogDebug($"Snapshot recorded with {initialSnapshot.Processes.Count} running processes.");
+        _logger.LogDebug($"Snapshot recorded with {initialSnapshot.Entries.Count} running processes.");
 
         // 2. Launch target command/URI
         if (!_provider.Launch(options.LaunchCommand))
@@ -761,7 +525,9 @@ public class ProcessTracker
 
         // 3. Track game session lifetime
         _logger.LogInfo($"Monitoring game session (timeout waiting for start: {options.TimeoutSeconds}s)...");
-        bool gameStarted = await TrackGameSessionAsync(initialSnapshot, options, cancellationToken);
+        var session = new LaunchProcesses(_provider, initialSnapshot, options);
+        bool gameStarted = await TrackGameSessionAsync(session, options, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (!gameStarted)
         {
@@ -769,61 +535,31 @@ public class ProcessTracker
             return 1;
         }
 
-        // 4. Close ONLY the specific launcher associated with this game, and ONLY if --close-launcher was requested
-        if (options.CloseLauncher)
+        // Minimize only clients verified during the game. User-owned clients stay untouched.
+        if (options.CloseLauncher && session.HasLauncher)
         {
-            var launcherTargets = DefaultProcessProvider.GetLauncherProcessNames(options.LaunchCommand);
-            if (launcherTargets.Length > 0)
-            {
-                // Seen now and gone by the time it is closed means it left by itself: see below.
-                bool launcherWasRunning = IsAnyRunning(launcherTargets);
-
-                // Suppress any launcher window (e.g. EA App popping up on game exit) immediately
-                // and return focus to Steam Big Picture while cloud saves sync.
-                _provider.MinimizeLauncherWindows(options.LaunchCommand);
-                _provider.FocusSteamBigPicture();
-
-                if (options.SyncDelaySeconds > 0)
-                {
-                    _logger.LogInfo($"Waiting {options.SyncDelaySeconds}s for launcher cloud saves to sync before closing...");
-                    var deadline = DateTime.UtcNow.AddSeconds(options.SyncDelaySeconds);
-                    while (DateTime.UtcNow < deadline && !cancellationToken.IsCancellationRequested)
-                    {
-                        var remaining = deadline - DateTime.UtcNow;
-                        var step = remaining > TimeSpan.FromMilliseconds(500)
-                            ? TimeSpan.FromMilliseconds(500)
-                            : remaining;
-                        if (step > TimeSpan.Zero)
-                        {
-                            await Task.Delay(step, cancellationToken);
-                        }
-                        _provider.MinimizeLauncherWindows(options.LaunchCommand);
-                    }
-                }
-
-                bool launcherLeftByItself = launcherWasRunning && !IsAnyRunning(launcherTargets);
-
-                _logger.LogInfo($"Closing launcher processes associated with '{options.LaunchCommand}'...");
-                _provider.CloseLauncherProcesses(options.LaunchCommand);
-
-                if (launcherLeftByItself)
-                {
-                    await CloseRestartedLauncherAsync(options.LaunchCommand, launcherTargets, cancellationToken);
-                }
-
-                _provider.FocusSteamBigPicture();
-            }
-            else
-            {
-                _logger.LogDebug("Direct executable launch: no third-party launcher needs to be closed.");
-                _provider.FocusSteamBigPicture();
-            }
-        }
-        else
-        {
+            session.Minimize();
             _provider.FocusSteamBigPicture();
+            var delay = TimeSpan.FromSeconds(options.SyncDelaySeconds);
+            var sync = Stopwatch.StartNew();
+            do
+            {
+                var remaining = delay - sync.Elapsed;
+                if (remaining > TimeSpan.Zero)
+                    await Task.Delay(remaining > TimeSpan.FromMilliseconds(500) ? TimeSpan.FromMilliseconds(500) : remaining,
+                        cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                session.Observe(_provider.CaptureSnapshot());
+                if (sync.Elapsed >= delay) break;
+                session.Minimize();
+            }
+            while (true);
+
+            if (session.HasLauncher) session.Close();
+            else await CloseRestartedLauncherAsync(session, cancellationToken);
         }
 
+        _provider.FocusSteamBigPicture();
         _logger.LogInfo("Game session ended. Non-Steam Launcher exiting with code 0.");
         return 0;
     }
@@ -873,7 +609,10 @@ public class ProcessTracker
                processName.Contains("setup", StringComparison.OrdinalIgnoreCase);
     }
 
-    public async Task<bool> TrackGameSessionAsync(ProcessSnapshot initialSnapshot, Options options, CancellationToken cancellationToken)
+    public Task<bool> TrackGameSessionAsync(ProcessSnapshot initialSnapshot, Options options, CancellationToken cancellationToken) =>
+        TrackGameSessionAsync(new LaunchProcesses(_provider, initialSnapshot, options), options, cancellationToken);
+
+    private async Task<bool> TrackGameSessionAsync(LaunchProcesses session, Options options, CancellationToken cancellationToken)
     {
         var startTime = DateTime.UtcNow;
         var timeoutSpan = TimeSpan.FromSeconds(options.TimeoutSeconds);
@@ -903,63 +642,32 @@ public class ProcessTracker
         bool hasWaitedForLauncherHandoff = false;
         bool hasFocusedGameWindow = false;
         DateTime? gameWindowWatchStartedAt = null;
-        var launcherProcessNames = DefaultProcessProvider.GetLauncherProcessNames(options.LaunchCommand);
+        var launcherProcessNames = session.Store;
         bool isDirectExeWithStoreLauncher = !string.IsNullOrWhiteSpace(options.LaunchCommand)
             && !options.LaunchCommand.Contains("://", StringComparison.Ordinal)
-            && launcherProcessNames.Length > 0;
+            && launcherProcessNames.Count > 0;
 
         while (!cancellationToken.IsCancellationRequested)
         {
-            if (options.DisableOverlay)
-            {
-                _provider.KillOverlayProcesses();
-            }
-
-            var currentSnapshot = _provider.CaptureSnapshot();
-            var newProcesses = initialSnapshot.GetNewProcesses(currentSnapshot);
-
-            var gameCandidates = newProcesses
+            // Once the game is known, skip unrelated processes before calling any native API.
+            bool promote = effectiveProcessName == null && hasGameStarted && IsLikelyBootstrapper(primaryProcessName);
+            var expectedName = promote ? null : primaryProcessName;
+            var gameCandidates = session.Observe(_provider.CaptureSnapshot())
+                .Where(p => expectedName == null || p.ProcessName.Equals(expectedName, StringComparison.OrdinalIgnoreCase))
                 .Where(p => !LauncherFilter.IsLauncherOrSystemProcess(p.ProcessName))
+                .Where(p => _provider.InCurrentSession(p.Id))
                 .ToList();
 
-            if (!string.IsNullOrEmpty(effectiveProcessName))
+            if (promote)
             {
-                gameCandidates = gameCandidates
-                    .Where(p => p.ProcessName.Equals(effectiveProcessName, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-            }
-            else if (hasGameStarted && !string.IsNullOrEmpty(primaryProcessName))
-            {
-                if (!IsLikelyBootstrapper(primaryProcessName))
+                var promotedGame = gameCandidates.FirstOrDefault(p => !IsLikelyBootstrapper(p.ProcessName));
+                if (promotedGame != null)
                 {
-                    // Lock onto the detected game process name so unrelated background apps
-                    // (e.g., compilers, IDEs, telemetry, taskkill) started during the session
-                    // are never mistakenly tracked as game processes.
-                    gameCandidates = gameCandidates
-                        .Where(p => p.ProcessName.Equals(primaryProcessName, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
+                    _logger.LogInfo($"Promoted target game process from bootstrapper '{primaryProcessName}' to '{promotedGame.ProcessName}' (PID: {promotedGame.Id})");
+                    primaryProcessName = promotedGame.ProcessName;
+                    trackedGamePids.Clear();
                 }
-                else
-                {
-                    // Primary process is a bootstrapper (e.g., *Launcher.exe). If a non-bootstrapper
-                    // game process appears, promote it to primary and lock onto it.
-                    var promotedGame = gameCandidates.FirstOrDefault(p => !IsLikelyBootstrapper(p.ProcessName));
-                    if (promotedGame != null)
-                    {
-                        _logger.LogInfo($"Promoted target game process from bootstrapper '{primaryProcessName}' to '{promotedGame.ProcessName}' (PID: {promotedGame.Id})");
-                        primaryProcessName = promotedGame.ProcessName;
-                        trackedGamePids.Clear();
-                        gameCandidates = gameCandidates
-                            .Where(p => p.ProcessName.Equals(primaryProcessName, StringComparison.OrdinalIgnoreCase))
-                            .ToList();
-                    }
-                    else
-                    {
-                        gameCandidates = gameCandidates
-                            .Where(p => p.ProcessName.Equals(primaryProcessName, StringComparison.OrdinalIgnoreCase))
-                            .ToList();
-                    }
-                }
+                gameCandidates.RemoveAll(p => !p.ProcessName.Equals(primaryProcessName, StringComparison.OrdinalIgnoreCase));
             }
 
             foreach (var p in gameCandidates)
@@ -976,12 +684,6 @@ public class ProcessTracker
             {
                 if (trackedGamePids.Count > 0)
                 {
-                    hasGameStarted = true;
-                    firstGameDetectedAt ??= DateTime.UtcNow;
-                }
-                else if (!string.IsNullOrEmpty(effectiveProcessName) && _provider.GetRunningInstanceCount(effectiveProcessName) > 0)
-                {
-                    _logger.LogInfo($"Detected running instance of explicit process: '{effectiveProcessName}'");
                     hasGameStarted = true;
                     firstGameDetectedAt ??= DateTime.UtcNow;
                 }
@@ -1003,59 +705,18 @@ public class ProcessTracker
                 }
             }
 
-            // Count how many tracked game processes are currently active
-            int activeCount = 0;
-            foreach (var pid in trackedGamePids)
-            {
-                if (currentSnapshot.Processes.ContainsKey(pid))
-                {
-                    activeCount++;
-                }
-            }
-
-            if (!string.IsNullOrEmpty(primaryProcessName))
-            {
-                int nameCount = _provider.GetRunningInstanceCount(primaryProcessName);
-                if (nameCount > activeCount)
-                {
-                    activeCount = nameCount;
-                }
-            }
+            // Reuse this tick's snapshot even when the overlay switch is enabled.
+            // A pre-existing instance with the same name must not extend the session.
+            var activeCount = gameCandidates.Count;
 
             if (activeCount == 0)
             {
                 // Brief pause and re-check to ensure no sub-process transitions
                 await Task.Delay(1500, cancellationToken);
                 var recheckSnapshot = _provider.CaptureSnapshot();
-                var recheckNew = initialSnapshot.GetNewProcesses(recheckSnapshot);
-                var recheckGame = recheckNew
-                    .Where(p => !LauncherFilter.IsLauncherOrSystemProcess(p.ProcessName))
-                    .ToList();
-
-                if (!string.IsNullOrEmpty(effectiveProcessName))
-                {
-                    recheckGame = recheckGame
-                        .Where(p => p.ProcessName.Equals(effectiveProcessName, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
-                }
-
-                int recheckActiveCount = 0;
-                foreach (var p in recheckGame)
-                {
-                    if (trackedGamePids.Contains(p.Id) || (primaryProcessName != null && p.ProcessName.Equals(primaryProcessName, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        recheckActiveCount++;
-                    }
-                }
-
-                if (!string.IsNullOrEmpty(primaryProcessName))
-                {
-                    int nameCount = _provider.GetRunningInstanceCount(primaryProcessName);
-                    if (nameCount > recheckActiveCount)
-                    {
-                        recheckActiveCount = nameCount;
-                    }
-                }
+                var recheckActiveCount = session.Observe(recheckSnapshot).Count(p =>
+                    p.ProcessName.Equals(primaryProcessName, StringComparison.OrdinalIgnoreCase) &&
+                    _provider.InCurrentSession(p.Id));
 
                 if (recheckActiveCount == 0)
                 {
@@ -1089,12 +750,13 @@ public class ProcessTracker
                 gameWindowWatchStartedAt ??= DateTime.UtcNow;
                 if (DateTime.UtcNow - gameWindowWatchStartedAt.Value <= TimeSpan.FromSeconds(15))
                 {
-                    if (_provider.FocusGameWindow(primaryProcessName))
+                    var game = gameCandidates.FirstOrDefault(p => p.ProcessName.Equals(primaryProcessName, StringComparison.OrdinalIgnoreCase));
+                    if (game != null && _provider.FocusGameWindow(game))
                     {
                         hasFocusedGameWindow = true;
-                        if (launcherProcessNames.Length > 0)
+                        if (launcherProcessNames.Count > 0)
                         {
-                            _provider.MinimizeLauncherWindows(options.LaunchCommand);
+                            session.Minimize();
                         }
                     }
                 }
@@ -1111,44 +773,7 @@ public class ProcessTracker
         return trackedGamePids.Count > 0;
     }
 
-    private static readonly HashSet<string> BackgroundOnlyLauncherServices = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "EABackgroundService",
-        "OriginClientService",
-        "OriginWebHelperService",
-        "GalaxyClientService",
-        "GalaxyCommunication",
-        "UplayService",
-        "GamingServices",
-        "gamingservicesnet"
-    };
-
-    private static bool IsInteractiveStoreLauncherRunning(ProcessSnapshot snapshot, string[] launcherProcessNames)
-    {
-        foreach (var procName in launcherProcessNames)
-        {
-            if (BackgroundOnlyLauncherServices.Contains(procName))
-                continue;
-
-            if (snapshot.Processes.Values.Any(name => name.Equals(procName, StringComparison.OrdinalIgnoreCase)))
-                return true;
-        }
-
-        return false;
-    }
-
-    private static bool CheckIfLauncherWasRunningInitially(ProcessSnapshot initialSnapshot, string launchCommand)
-    {
-        var targetProcesses = DefaultProcessProvider.GetLauncherProcessNames(launchCommand);
-        foreach (var procName in targetProcesses)
-        {
-            if (initialSnapshot.Processes.Values.Any(name => name.Equals(procName, StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+    private bool IsInteractiveStoreLauncherRunning(ProcessSnapshot snapshot, IReadOnlySet<string> launcherProcessNames) =>
+        snapshot.Entries.Values.Any(p => LaunchProcesses.IsClient(p.ProcessName) &&
+            launcherProcessNames.Contains(p.ProcessName) && _provider.InCurrentSession(p.Id));
 }
-
-

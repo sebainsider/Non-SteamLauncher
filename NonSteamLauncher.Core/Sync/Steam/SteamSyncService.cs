@@ -38,20 +38,18 @@ public class SteamSyncService
         _artworkService = artworkService ?? new SteamArtworkService(logger: _logger);
     }
 
-    private void SaveShortcuts(string path, List<SteamShortcut> shortcuts)
-    {
-        _steamLocator.EnsureProfileUnchanged();
-        ShortcutsVdfStore.Save(path, shortcuts);
-    }
+    private void SaveShortcuts(string path, List<SteamShortcut> shortcuts, byte[]? original) =>
+        ShortcutsVdfStore.Save(path, shortcuts, original, _steamLocator.EnsureProfileUnchanged);
 
     public static bool IsManagedWrapperExe(string? exe)
     {
         if (string.IsNullOrWhiteSpace(exe))
             return false;
 
-        return exe.Contains("NonSteamLauncher", StringComparison.OrdinalIgnoreCase) ||
-               exe.Contains("BigPicturePlus", StringComparison.OrdinalIgnoreCase) ||
-               exe.Contains("ConsolePc", StringComparison.OrdinalIgnoreCase);
+        var name = Path.GetFileNameWithoutExtension(exe.Trim().Trim('"', '\''));
+        return name.Equals("NonSteamLauncher", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("BigPicturePlus", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("ConsolePc", StringComparison.OrdinalIgnoreCase);
     }
 
     // Steam can track a local game directly. Store protocols and handoffs still need the tracker.
@@ -93,24 +91,40 @@ public class SteamSyncService
         }
 
         // The target has not changed. Keep the user's existing store and overlay options.
-        if (shortcut.LaunchOptions.StartsWith(plainLaunch, StringComparison.OrdinalIgnoreCase))
+        if (ShortcutIdentity.SameLaunchTarget(shortcut, target))
             return false;
         shortcut.LaunchOptions = BuildLaunchOptions(target);
         return true;
     }
 
-    private static SteamShortcut CreateShortcut(InstalledGame game, string wrapperExe, string wrapperDir)
+    private static SteamShortcut CreateShortcut(InstalledGame game, string wrapperExe, string wrapperDir,
+        IReadOnlyList<SteamShortcut> existing)
     {
         bool direct = CanLaunchDirectly(game.LaunchUri);
         string exe = direct ? $"\"{game.LaunchUri}\"" : wrapperExe;
+        var title = game.Title;
+        bool Collides(string name)
+        {
+            var id = SteamCrc32.GenerateAppId(exe, name);
+            return existing.Any(s => ShortcutIdentity.Id(s) == id ||
+                (s.AppName.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+                 s.Exe.Trim('"').Equals(exe.Trim('"'), StringComparison.OrdinalIgnoreCase)));
+        }
+        if (Collides(title))
+        {
+            title = $"{game.Title} ({game.Launcher})";
+            if (string.IsNullOrWhiteSpace(game.Launcher) || Collides(title))
+                throw new InvalidOperationException($"Duplicate Steam shortcut for '{game.Title}'. Choose a distinct title.");
+        }
+
         return new SteamShortcut
         {
-            AppName = game.Title,
+            AppName = title,
             Exe = exe,
             StartDir = direct ? $"\"{Path.GetDirectoryName(game.LaunchUri)}\"" : wrapperDir,
             LaunchOptions = direct ? string.Empty : BuildLaunchOptions(game.LaunchUri),
             Icon = game.IconPath ?? "",
-            AppId = SteamCrc32.GenerateAppId(exe, game.Title),
+            AppId = SteamCrc32.GenerateAppId(exe, title),
             Tags = new List<string> { game.Launcher }
         };
     }
@@ -150,9 +164,11 @@ public class SteamSyncService
                 continue;
 
             List<SteamShortcut> shortcuts;
+            byte[] original;
             try
             {
-                shortcuts = ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(shortcutsPath));
+                original = File.ReadAllBytes(shortcutsPath);
+                shortcuts = ShortcutsVdfStore.ReadComplete(original);
             }
             catch when (_steamLocator.ProfileId is null)
             {
@@ -186,12 +202,12 @@ public class SteamSyncService
                 {
                     try
                     {
-                        SaveShortcuts(shortcutsPath, shortcuts);
+                        SaveShortcuts(shortcutsPath, shortcuts, original);
                         updatedProfiles++;
                     }
                     catch (Exception ex)
                     {
-                        if (_steamLocator.ProfileId.HasValue) throw;
+                        if (_steamLocator.ProfileId.HasValue || ex is ShortcutRevisionConflictException) throw;
                         _logger.LogError($"Failed migrating shortcuts in '{profileDir}': {ex.Message}");
                     }
                 }
@@ -277,11 +293,7 @@ public class SteamSyncService
             string? detectedLauncher = DetectLauncherFromPath(cleanExe, s.StartDir);
             if (detectedLauncher != null)
             {
-                string normShortcutName = GameDetector.NormalizeTitle(s.AppName);
-                bool alreadyInList = games.Any(g =>
-                    g.Title.Equals(s.AppName, StringComparison.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrEmpty(normShortcutName) && GameDetector.NormalizeTitle(g.Title).Equals(normShortcutName, StringComparison.OrdinalIgnoreCase)) ||
-                    (!string.IsNullOrEmpty(g.ExecutablePath) && g.ExecutablePath.Equals(cleanExe, StringComparison.OrdinalIgnoreCase)));
+                bool alreadyInList = games.Any(g => ShortcutIdentity.Matches(s, g));
 
                 if (!alreadyInList)
                 {
@@ -302,7 +314,7 @@ public class SteamSyncService
         var matchedShortcuts = new HashSet<SteamShortcut>();
         foreach (var game in games)
         {
-            var matchingShortcut = FindMatchingShortcut(allShortcuts, game);
+            var matchingShortcut = ShortcutIdentity.Find(allShortcuts, game);
             if (matchingShortcut != null)
             {
                 matchedShortcuts.Add(matchingShortcut);
@@ -332,26 +344,6 @@ public class SteamSyncService
         }
 
         // Also discover any manual / external shortcuts or games already in shortcuts.vdf
-        var seenTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var g in result.ExistingGames)
-        {
-            if (!string.IsNullOrWhiteSpace(g.Title))
-            {
-                seenTitles.Add(g.Title);
-                string norm = GameDetector.NormalizeTitle(g.Title);
-                if (!string.IsNullOrEmpty(norm)) seenTitles.Add(norm);
-            }
-        }
-        foreach (var g in result.PendingGames)
-        {
-            if (!string.IsNullOrWhiteSpace(g.Title))
-            {
-                seenTitles.Add(g.Title);
-                string norm = GameDetector.NormalizeTitle(g.Title);
-                if (!string.IsNullOrEmpty(norm)) seenTitles.Add(norm);
-            }
-        }
-
         foreach (var s in allShortcuts)
         {
             if (matchedShortcuts.Contains(s))
@@ -360,14 +352,6 @@ public class SteamSyncService
             string cleanTitle = s.AppName?.Trim() ?? string.Empty;
             if (string.IsNullOrEmpty(cleanTitle))
                 continue;
-
-            string normTitle = GameDetector.NormalizeTitle(cleanTitle);
-            if (seenTitles.Contains(cleanTitle) || (!string.IsNullOrEmpty(normTitle) && seenTitles.Contains(normTitle)))
-                continue;
-
-            seenTitles.Add(cleanTitle);
-            if (!string.IsNullOrEmpty(normTitle))
-                seenTitles.Add(normTitle);
 
             string cleanExe = s.Exe.Trim('"', '\'');
             string launcherTag = (s.Tags != null && s.Tags.Count > 0 && !string.IsNullOrWhiteSpace(s.Tags[0]))
@@ -384,7 +368,7 @@ public class SteamSyncService
             {
                 Title = cleanTitle,
                 Launcher = launcherTag,
-                LaunchUri = cleanExe,
+                LaunchUri = ShortcutIdentity.Target(s),
                 ExecutablePath = cleanExe,
                 IconPath = !string.IsNullOrEmpty(s.Icon) ? s.Icon : (File.Exists(cleanExe) ? cleanExe : null),
                 AppId = appId != 0 ? appId : null,
@@ -427,9 +411,11 @@ public class SteamSyncService
                 continue;
 
             List<SteamShortcut> shortcuts;
+            byte[] original;
             try
             {
-                shortcuts = ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(shortcutsPath));
+                original = File.ReadAllBytes(shortcutsPath);
+                shortcuts = ShortcutsVdfStore.ReadComplete(original);
             }
             catch when (_steamLocator.ProfileId is null)
             {
@@ -439,9 +425,10 @@ public class SteamSyncService
             bool iconsModified = false;
             foreach (var s in shortcuts)
             {
-                var matchedGame = games.FirstOrDefault(g =>
-                    g.Title.Equals(s.AppName, StringComparison.OrdinalIgnoreCase) ||
-                    GameDetector.NormalizeTitle(g.Title).Equals(GameDetector.NormalizeTitle(s.AppName), StringComparison.OrdinalIgnoreCase));
+                var candidates = games.Where(g => ShortcutIdentity.Matches(s, g)).Take(2).ToList();
+                if (candidates.Count > 1 || shortcuts.Any(other => other != s && ShortcutIdentity.Id(other) == ShortcutIdentity.Id(s)))
+                    continue;
+                var matchedGame = candidates.SingleOrDefault();
 
                 if (!IsManagedWrapperExe(s.Exe) && (matchedGame == null || !IsConfigured(s, matchedGame)))
                     continue;
@@ -468,9 +455,9 @@ public class SteamSyncService
             {
                 try
                 {
-                    SaveShortcuts(shortcutsPath, shortcuts);
+                    SaveShortcuts(shortcutsPath, shortcuts, original);
                 }
-                catch when (_steamLocator.ProfileId is null) { }
+                catch (Exception ex) when (_steamLocator.ProfileId is null && ex is not ShortcutRevisionConflictException) { }
             }
         }
 
@@ -519,7 +506,7 @@ public class SteamSyncService
             uint appId = game.AppId ?? 0;
             if (appId == 0 && shortcuts.Count > 0)
             {
-                var match = FindMatchingShortcut(shortcuts, game);
+                var match = ShortcutIdentity.Find(shortcuts, game);
                 if (match != null)
                 {
                     appId = match.AppId != 0
@@ -571,9 +558,11 @@ public class SteamSyncService
                 continue;
 
             List<SteamShortcut> shortcuts;
+            byte[] original;
             try
             {
-                shortcuts = ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(shortcutsPath));
+                original = File.ReadAllBytes(shortcutsPath);
+                shortcuts = ShortcutsVdfStore.ReadComplete(original);
             }
             catch when (_steamLocator.ProfileId is null)
             {
@@ -584,11 +573,7 @@ public class SteamSyncService
 
             foreach (var selection in selections)
             {
-                var matchingShortcut = FindMatchingShortcut(shortcuts, selection.Game);
-                if (matchingShortcut == null && selection.AppId != 0)
-                {
-                    matchingShortcut = shortcuts.FirstOrDefault(s => s.AppId == selection.AppId);
-                }
+                var matchingShortcut = ShortcutIdentity.Find(shortcuts, selection.Game, selection.AppId);
                 if (matchingShortcut == null)
                     continue;
 
@@ -616,9 +601,9 @@ public class SteamSyncService
             {
                 try
                 {
-                    SaveShortcuts(shortcutsPath, shortcuts);
+                    SaveShortcuts(shortcutsPath, shortcuts, original);
                 }
-                catch when (_steamLocator.ProfileId is null) { }
+                catch (Exception ex) when (_steamLocator.ProfileId is null && ex is not ShortcutRevisionConflictException) { }
             }
         }
 
@@ -667,7 +652,7 @@ public class SteamSyncService
 
             // An unreadable shortcuts.vdf is never treated as empty: writing it back would erase
             // the user's whole Non-Steam library. Skip the profile and leave the file alone.
-            if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError))
+            if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError, out var original))
             {
                 if (_steamLocator.ProfileId.HasValue) throw new InvalidDataException(loadError);
                 _logger.LogError($"  Skipping profile {profileId}: 'shortcuts.vdf' could not be read ({loadError}). The file was left untouched.");
@@ -679,7 +664,7 @@ public class SteamSyncService
 
             foreach (var game in selectedGames)
             {
-                var existingShortcut = FindMatchingShortcut(shortcuts, game);
+                var existingShortcut = ShortcutIdentity.Find(shortcuts, game, forSync: true);
                 SteamShortcut targetShortcut;
 
                 if (existingShortcut != null)
@@ -705,6 +690,7 @@ public class SteamSyncService
                     }
                     else
                     {
+                        existingShortcut.AppId = ShortcutIdentity.Id(existingShortcut);
                         existingShortcut.Exe = exePath;
                         existingShortcut.StartDir = startDir;
                         existingShortcut.LaunchOptions = BuildLaunchOptions(game.LaunchUri);
@@ -716,14 +702,10 @@ public class SteamSyncService
                         {
                             existingShortcut.Tags.Add(game.Launcher);
                         }
-                        if (existingShortcut.AppId == 0)
-                        {
-                            existingShortcut.AppId = SteamCrc32.GenerateAppId(existingShortcut.Exe, existingShortcut.AppName);
-                        }
 
                         targetShortcut = existingShortcut;
                         profileAdded++;
-                        if (!addedGames.Any(g => g.Title.Equals(game.Title, StringComparison.OrdinalIgnoreCase)))
+                        if (!addedGames.Any(g => ShortcutIdentity.Key(g).Equals(ShortcutIdentity.Key(game), StringComparison.OrdinalIgnoreCase)))
                         {
                             addedGames.Add(game);
                         }
@@ -732,11 +714,11 @@ public class SteamSyncService
                 }
                 else
                 {
-                    var newShortcut = CreateShortcut(game, exePath, startDir);
+                    var newShortcut = CreateShortcut(game, exePath, startDir, shortcuts);
                     shortcuts.Add(newShortcut);
                     targetShortcut = newShortcut;
                     profileAdded++;
-                    if (!addedGames.Any(g => g.Title.Equals(game.Title, StringComparison.OrdinalIgnoreCase)))
+                    if (!addedGames.Any(g => ShortcutIdentity.Key(g).Equals(ShortcutIdentity.Key(game), StringComparison.OrdinalIgnoreCase)))
                     {
                         addedGames.Add(game);
                     }
@@ -767,13 +749,13 @@ public class SteamSyncService
                 try
                 {
                     Directory.CreateDirectory(configDir);
-                    SaveShortcuts(shortcutsPath, shortcuts);
+                    SaveShortcuts(shortcutsPath, shortcuts, original);
                     _logger.LogInfo($"  Saved {shortcuts.Count} shortcut(s) to '{shortcutsPath}'.");
                     updatedProfiles++;
                 }
                 catch (Exception ex)
                 {
-                    if (_steamLocator.ProfileId.HasValue) throw;
+                    if (_steamLocator.ProfileId.HasValue || ex is ShortcutRevisionConflictException) throw;
                     _logger.LogError($"  Error writing 'shortcuts.vdf' for profile {profileId}: {ex.Message}");
                 }
             }
@@ -859,7 +841,7 @@ public class SteamSyncService
 
             _logger.LogInfo($"Processing Steam user profile: {profileId}");
 
-            if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError))
+            if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError, out var original))
             {
                 // Never "start fresh" here: that would overwrite the user's library with an empty one.
                 if (_steamLocator.ProfileId.HasValue) throw new InvalidDataException(loadError);
@@ -879,7 +861,7 @@ public class SteamSyncService
 
             foreach (var game in games)
             {
-                var existingShortcut = FindMatchingShortcut(shortcuts, game);
+                var existingShortcut = ShortcutIdentity.Find(shortcuts, game, forSync: true);
 
                 if (existingShortcut != null)
                 {
@@ -923,7 +905,7 @@ public class SteamSyncService
                         }
 
                         profileExisting++;
-                        if (!result.ExistingGames.Any(g => g.Title.Equals(game.Title, StringComparison.OrdinalIgnoreCase)))
+                        if (!result.ExistingGames.Any(g => ShortcutIdentity.Key(g).Equals(ShortcutIdentity.Key(game), StringComparison.OrdinalIgnoreCase)))
                         {
                             result.ExistingGames.Add(game);
                         }
@@ -931,8 +913,9 @@ public class SteamSyncService
                         continue;
                     }
 
-                    // Existing shortcut calls the .exe directly! Upgrade it to use NonSteamLauncher wrapper
+                    // Preserve the direct shortcut's original Steam identity when wrapping it.
                     _logger.LogInfo($"  ⚡ Upgrading existing Steam shortcut '{existingShortcut.AppName}' from direct exe to NonSteamLauncher wrapper...");
+                    existingShortcut.AppId = ShortcutIdentity.Id(existingShortcut);
                     existingShortcut.Exe = exePath;
                     existingShortcut.StartDir = startDir;
                     existingShortcut.LaunchOptions = BuildLaunchOptions(game.LaunchUri);
@@ -943,10 +926,6 @@ public class SteamSyncService
                     if (!existingShortcut.Tags.Contains(game.Launcher))
                     {
                         existingShortcut.Tags.Add(game.Launcher);
-                    }
-                    if (existingShortcut.AppId == 0)
-                    {
-                        existingShortcut.AppId = SteamCrc32.GenerateAppId(existingShortcut.Exe, existingShortcut.AppName);
                     }
 
                     if (downloadArtwork)
@@ -962,7 +941,7 @@ public class SteamSyncService
                     }
 
                     profileAdded++;
-                    if (!result.AddedGames.Any(g => g.Title.Equals(game.Title, StringComparison.OrdinalIgnoreCase)))
+                    if (!result.AddedGames.Any(g => ShortcutIdentity.Key(g).Equals(ShortcutIdentity.Key(game), StringComparison.OrdinalIgnoreCase)))
                     {
                         result.AddedGames.Add(game);
                     }
@@ -970,7 +949,7 @@ public class SteamSyncService
                     continue;
                 }
 
-                var newShortcut = CreateShortcut(game, exePath, startDir);
+                var newShortcut = CreateShortcut(game, exePath, startDir, shortcuts);
                 if (downloadArtwork)
                 {
                     var artRes = _artworkService.EnsureArtworkForShortcut(
@@ -985,7 +964,7 @@ public class SteamSyncService
 
                 shortcuts.Add(newShortcut);
                 profileAdded++;
-                if (!result.AddedGames.Any(g => g.Title.Equals(game.Title, StringComparison.OrdinalIgnoreCase)))
+                if (!result.AddedGames.Any(g => ShortcutIdentity.Key(g).Equals(ShortcutIdentity.Key(game), StringComparison.OrdinalIgnoreCase)))
                 {
                     result.AddedGames.Add(game);
                 }
@@ -1004,6 +983,7 @@ public class SteamSyncService
                 if (detectedLauncher != null && !CanLaunchDirectly(cleanExe))
                 {
                     _logger.LogInfo($"  ⚡ Detected direct-exe shortcut '{s.AppName}' [{detectedLauncher}]. Upgrading to NonSteamLauncher...");
+                    s.AppId = ShortcutIdentity.Id(s);
                     s.Exe = exePath;
                     s.StartDir = startDir;
                     s.LaunchOptions = BuildLaunchOptions(cleanExe);
@@ -1014,10 +994,6 @@ public class SteamSyncService
                     if (!s.Tags.Contains(detectedLauncher))
                     {
                         s.Tags.Add(detectedLauncher);
-                    }
-                    if (s.AppId == 0)
-                    {
-                        s.AppId = SteamCrc32.GenerateAppId(exePath, s.AppName);
                     }
 
                     var adoptedGame = new InstalledGame
@@ -1042,7 +1018,7 @@ public class SteamSyncService
                     }
 
                     profileAdded++;
-                    if (!result.AddedGames.Any(g => g.Title.Equals(adoptedGame.Title, StringComparison.OrdinalIgnoreCase)))
+                    if (!result.AddedGames.Any(g => ShortcutIdentity.Key(g).Equals(ShortcutIdentity.Key(adoptedGame), StringComparison.OrdinalIgnoreCase)))
                     {
                         result.AddedGames.Add(adoptedGame);
                     }
@@ -1065,13 +1041,13 @@ public class SteamSyncService
                     {
                         Directory.CreateDirectory(configDir);
 
-                        SaveShortcuts(shortcutsPath, shortcuts);
+                        SaveShortcuts(shortcutsPath, shortcuts, original);
                         _logger.LogInfo($"  Saved {shortcuts.Count} shortcut(s) to '{shortcutsPath}'.");
                         result.UpdatedProfilesCount++;
                     }
                     catch (Exception ex)
                     {
-                        if (_steamLocator.ProfileId.HasValue) throw;
+                        if (_steamLocator.ProfileId.HasValue || ex is ShortcutRevisionConflictException) throw;
                         _logger.LogError($"  Error writing 'shortcuts.vdf' for profile {profileId}: {ex.Message}");
                     }
                 }
@@ -1157,13 +1133,15 @@ public class SteamSyncService
                 continue;
 
             List<SteamShortcut> shortcuts;
+            byte[] original;
             try
             {
-                byte[] data = File.ReadAllBytes(shortcutsPath);
-                shortcuts = VdfBinaryReader.ReadShortcuts(data);
+                original = File.ReadAllBytes(shortcutsPath);
+                shortcuts = ShortcutsVdfStore.ReadComplete(original);
             }
             catch (Exception ex)
             {
+                if (_steamLocator.ProfileId.HasValue) throw;
                 _logger.LogError($"Could not read 'shortcuts.vdf' in profile {profileId}: {ex.Message}");
                 continue;
             }
@@ -1171,10 +1149,18 @@ public class SteamSyncService
             int profileRemoved = 0;
             var appIdsToRemoveArtwork = new List<uint>();
 
+            // Resolve against the original list: removing one entry must not turn
+            // a previously ambiguous name into a unique match.
+            var targets = new Dictionary<SteamShortcut, InstalledGame>();
+            foreach (var requested in gamesToRemove)
+            {
+                var target = ShortcutIdentity.Find(shortcuts, requested);
+                if (target != null) targets.TryAdd(target, requested);
+            }
             for (int i = shortcuts.Count - 1; i >= 0; i--)
             {
                 var s = shortcuts[i];
-                var match = gamesToRemove.FirstOrDefault(g => IsShortcutMatch(s, g));
+                targets.TryGetValue(s, out var match);
                 if (match != null)
                 {
                     uint id = s.AppId;
@@ -1189,7 +1175,7 @@ public class SteamSyncService
 
                     shortcuts.RemoveAt(i);
                     profileRemoved++;
-                    if (!removedGames.Any(rg => rg.Title.Equals(match.Title, StringComparison.OrdinalIgnoreCase)))
+                    if (!removedGames.Any(rg => rg.AppId == match.AppId && ShortcutIdentity.Key(rg).Equals(ShortcutIdentity.Key(match), StringComparison.OrdinalIgnoreCase)))
                     {
                         removedGames.Add(match);
                     }
@@ -1205,7 +1191,7 @@ public class SteamSyncService
                     try
                     {
                         Directory.CreateDirectory(configDir);
-                        SaveShortcuts(shortcutsPath, shortcuts);
+                        SaveShortcuts(shortcutsPath, shortcuts, original);
                         _logger.LogInfo($"  Saved {shortcuts.Count} remaining shortcut(s) to '{shortcutsPath}'.");
                         updatedProfiles++;
 
@@ -1220,7 +1206,7 @@ public class SteamSyncService
                     }
                     catch (Exception ex)
                     {
-                        if (_steamLocator.ProfileId.HasValue) throw;
+                        if (_steamLocator.ProfileId.HasValue || ex is ShortcutRevisionConflictException) throw;
                         _logger.LogError($"  Error writing 'shortcuts.vdf' for profile {profileId}: {ex.Message}");
                     }
                 }
@@ -1236,28 +1222,6 @@ public class SteamSyncService
         inspectResult.RemovedGames = removedGames;
         inspectResult.UpdatedProfilesCount = updatedProfiles;
         return inspectResult;
-    }
-
-    private static bool IsShortcutMatch(SteamShortcut s, InstalledGame g)
-    {
-        if (g.AppId.HasValue && g.AppId.Value != 0 && s.AppId != 0 && s.AppId == g.AppId.Value)
-            return true;
-
-        if (s.AppName.Equals(g.Title, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        string normS = GameDetector.NormalizeTitle(s.AppName);
-        string normG = GameDetector.NormalizeTitle(g.Title);
-        if (!string.IsNullOrEmpty(normS) && normS.Equals(normG, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        if (!string.IsNullOrEmpty(g.LaunchUri) && s.LaunchOptions.Contains(g.LaunchUri, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        if (!string.IsNullOrEmpty(g.ExecutablePath) && s.Exe.Trim('"', '\'').Equals(g.ExecutablePath, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        return false;
     }
 
     private void RemoveArtworkForAppId(string gridDir, uint appId)
@@ -1291,17 +1255,6 @@ public class SteamSyncService
             }
         }
         catch { }
-    }
-
-    private static SteamShortcut? FindMatchingShortcut(IEnumerable<SteamShortcut> shortcuts, InstalledGame game)
-    {
-        string normGameTitle = GameDetector.NormalizeTitle(game.Title);
-        return shortcuts.FirstOrDefault(s =>
-            s.AppName.Equals(game.Title, StringComparison.OrdinalIgnoreCase) ||
-            (!string.IsNullOrEmpty(normGameTitle) && GameDetector.NormalizeTitle(s.AppName).Equals(normGameTitle, StringComparison.OrdinalIgnoreCase)) ||
-            (!string.IsNullOrEmpty(game.LaunchUri) && s.LaunchOptions.Contains(game.LaunchUri, StringComparison.OrdinalIgnoreCase)) ||
-            (!string.IsNullOrEmpty(game.ExecutablePath) && s.Exe.Trim('"', '\'').Equals(game.ExecutablePath, StringComparison.OrdinalIgnoreCase))
-        );
     }
 
     public static string? DetectLauncherFromPath(string exePath, string? startDir)
