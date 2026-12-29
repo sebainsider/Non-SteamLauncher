@@ -8,10 +8,18 @@ public class SteamLocator
     private readonly IRegistryReader _registry;
     private readonly Logger? _logger;
 
-    public SteamLocator(IRegistryReader? registry = null, Logger? logger = null)
+    // An embedding client can pin an operation to the account that initiated it.
+    // Standalone callers retain their existing multi-profile behavior.
+    private readonly Func<uint>? _activeProfile;
+    internal uint? ProfileId { get; }
+
+    public SteamLocator(IRegistryReader? registry = null, Logger? logger = null, Func<uint>? activeProfile = null)
     {
         _registry = registry ?? new WindowsRegistryReader();
         _logger = logger;
+        _activeProfile = activeProfile;
+        ProfileId = activeProfile?.Invoke();
+        if (ProfileId == 0) throw new InvalidOperationException("Sign in to Steam before managing shortcuts.");
     }
 
     public string? FindSteamInstallDirectory(string? explicitPath = null)
@@ -78,10 +86,24 @@ public class SteamLocator
         return null;
     }
 
+    internal void EnsureProfileUnchanged()
+    {
+        if (_activeProfile is not null && _activeProfile() != ProfileId)
+            throw new InvalidOperationException("Steam profile changed. Refresh the library and try again.");
+    }
+
     public List<string> FindUserProfiles(string steamDirectory)
     {
         var profiles = new List<string>();
         string userdataDir = Path.Combine(steamDirectory, "userdata");
+
+        if (ProfileId is uint idToUse)
+        {
+            EnsureProfileUnchanged();
+            var path = Path.Combine(userdataDir, idToUse.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (!Directory.Exists(path)) throw new DirectoryNotFoundException("The active Steam profile is unavailable.");
+            return [path];
+        }
 
         if (!Directory.Exists(userdataDir))
         {

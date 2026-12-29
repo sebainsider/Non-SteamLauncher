@@ -12,6 +12,17 @@ namespace NonSteamLauncher.Sync.Steam;
 /// </summary>
 public static class ShortcutsVdfStore
 {
+    // The low-level reader accepts EOF between records. A file used for editing
+    // must include the closing marker after the shortcuts map.
+    public static List<SteamShortcut> ReadComplete(byte[] data)
+    {
+        using var stream = new MemoryStream(data, writable: false);
+        var shortcuts = VdfBinaryReader.ReadShortcuts(stream);
+        if (stream.Position != stream.Length - 1 || stream.ReadByte() != 0x08)
+            throw new InvalidDataException("Incomplete or unsupported Steam shortcuts file.");
+        return shortcuts;
+    }
+
     /// <summary>Number of rotated backups kept next to shortcuts.vdf (.bak, .bak.1 ... .bak.N-1).</summary>
     public const int BackupGenerations = 5;
 
@@ -34,7 +45,7 @@ public static class ShortcutsVdfStore
             if (data.Length == 0)
                 return true;
 
-            shortcuts = VdfBinaryReader.ReadShortcuts(data);
+            shortcuts = ReadComplete(data);
             return true;
         }
         catch (Exception ex)

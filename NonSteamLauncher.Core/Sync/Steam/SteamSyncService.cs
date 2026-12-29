@@ -38,6 +38,12 @@ public class SteamSyncService
         _artworkService = artworkService ?? new SteamArtworkService(logger: _logger);
     }
 
+    private void SaveShortcuts(string path, List<SteamShortcut> shortcuts)
+    {
+        _steamLocator.EnsureProfileUnchanged();
+        ShortcutsVdfStore.Save(path, shortcuts);
+    }
+
     public static bool IsManagedWrapperExe(string? exe)
     {
         if (string.IsNullOrWhiteSpace(exe))
@@ -146,9 +152,9 @@ public class SteamSyncService
             List<SteamShortcut> shortcuts;
             try
             {
-                shortcuts = VdfBinaryReader.ReadShortcuts(File.ReadAllBytes(shortcutsPath));
+                shortcuts = ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(shortcutsPath));
             }
-            catch
+            catch when (_steamLocator.ProfileId is null)
             {
                 continue;
             }
@@ -180,11 +186,12 @@ public class SteamSyncService
                 {
                     try
                     {
-                        ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
+                        SaveShortcuts(shortcutsPath, shortcuts);
                         updatedProfiles++;
                     }
                     catch (Exception ex)
                     {
+                        if (_steamLocator.ProfileId.HasValue) throw;
                         _logger.LogError($"Failed migrating shortcuts in '{profileDir}': {ex.Message}");
                     }
                 }
@@ -250,10 +257,11 @@ public class SteamSyncService
                 try
                 {
                     byte[] data = File.ReadAllBytes(shortcutsPath);
-                    allShortcuts.AddRange(VdfBinaryReader.ReadShortcuts(data));
+                    allShortcuts.AddRange(ShortcutsVdfStore.ReadComplete(data));
                 }
                 catch (Exception ex)
                 {
+                    if (_steamLocator.ProfileId.HasValue) throw;
                     _logger.LogWarning($"Could not read 'shortcuts.vdf' in '{profileDir}': {ex.Message}");
                 }
             }
@@ -421,9 +429,9 @@ public class SteamSyncService
             List<SteamShortcut> shortcuts;
             try
             {
-                shortcuts = VdfBinaryReader.ReadShortcuts(File.ReadAllBytes(shortcutsPath));
+                shortcuts = ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(shortcutsPath));
             }
-            catch
+            catch when (_steamLocator.ProfileId is null)
             {
                 continue;
             }
@@ -460,9 +468,9 @@ public class SteamSyncService
             {
                 try
                 {
-                    ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
+                    SaveShortcuts(shortcutsPath, shortcuts);
                 }
-                catch { }
+                catch when (_steamLocator.ProfileId is null) { }
             }
         }
 
@@ -499,9 +507,9 @@ public class SteamSyncService
                 {
                     try
                     {
-                        shortcuts = VdfBinaryReader.ReadShortcuts(File.ReadAllBytes(shortcutsPath));
+                        shortcuts = ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(shortcutsPath));
                     }
-                    catch { }
+                    catch when (_steamLocator.ProfileId is null) { }
                 }
             }
         }
@@ -565,9 +573,9 @@ public class SteamSyncService
             List<SteamShortcut> shortcuts;
             try
             {
-                shortcuts = VdfBinaryReader.ReadShortcuts(File.ReadAllBytes(shortcutsPath));
+                shortcuts = ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(shortcutsPath));
             }
-            catch
+            catch when (_steamLocator.ProfileId is null)
             {
                 continue;
             }
@@ -608,9 +616,9 @@ public class SteamSyncService
             {
                 try
                 {
-                    ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
+                    SaveShortcuts(shortcutsPath, shortcuts);
                 }
-                catch { }
+                catch when (_steamLocator.ProfileId is null) { }
             }
         }
 
@@ -661,6 +669,7 @@ public class SteamSyncService
             // the user's whole Non-Steam library. Skip the profile and leave the file alone.
             if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError))
             {
+                if (_steamLocator.ProfileId.HasValue) throw new InvalidDataException(loadError);
                 _logger.LogError($"  Skipping profile {profileId}: 'shortcuts.vdf' could not be read ({loadError}). The file was left untouched.");
                 continue;
             }
@@ -758,12 +767,13 @@ public class SteamSyncService
                 try
                 {
                     Directory.CreateDirectory(configDir);
-                    ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
+                    SaveShortcuts(shortcutsPath, shortcuts);
                     _logger.LogInfo($"  Saved {shortcuts.Count} shortcut(s) to '{shortcutsPath}'.");
                     updatedProfiles++;
                 }
                 catch (Exception ex)
                 {
+                    if (_steamLocator.ProfileId.HasValue) throw;
                     _logger.LogError($"  Error writing 'shortcuts.vdf' for profile {profileId}: {ex.Message}");
                 }
             }
@@ -852,6 +862,7 @@ public class SteamSyncService
             if (!ShortcutsVdfStore.TryLoad(shortcutsPath, out List<SteamShortcut> shortcuts, out string? loadError))
             {
                 // Never "start fresh" here: that would overwrite the user's library with an empty one.
+                if (_steamLocator.ProfileId.HasValue) throw new InvalidDataException(loadError);
                 _logger.LogError($"  Skipping profile {profileId}: 'shortcuts.vdf' could not be read ({loadError}). The file was left untouched.");
                 result.ErrorMessage = $"Steam profile {profileId} was skipped because its shortcuts.vdf could not be read.";
                 continue;
@@ -1054,12 +1065,13 @@ public class SteamSyncService
                     {
                         Directory.CreateDirectory(configDir);
 
-                        ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
+                        SaveShortcuts(shortcutsPath, shortcuts);
                         _logger.LogInfo($"  Saved {shortcuts.Count} shortcut(s) to '{shortcutsPath}'.");
                         result.UpdatedProfilesCount++;
                     }
                     catch (Exception ex)
                     {
+                        if (_steamLocator.ProfileId.HasValue) throw;
                         _logger.LogError($"  Error writing 'shortcuts.vdf' for profile {profileId}: {ex.Message}");
                     }
                 }
@@ -1193,7 +1205,7 @@ public class SteamSyncService
                     try
                     {
                         Directory.CreateDirectory(configDir);
-                        ShortcutsVdfStore.Save(shortcutsPath, shortcuts);
+                        SaveShortcuts(shortcutsPath, shortcuts);
                         _logger.LogInfo($"  Saved {shortcuts.Count} remaining shortcut(s) to '{shortcutsPath}'.");
                         updatedProfiles++;
 
@@ -1208,6 +1220,7 @@ public class SteamSyncService
                     }
                     catch (Exception ex)
                     {
+                        if (_steamLocator.ProfileId.HasValue) throw;
                         _logger.LogError($"  Error writing 'shortcuts.vdf' for profile {profileId}: {ex.Message}");
                     }
                 }

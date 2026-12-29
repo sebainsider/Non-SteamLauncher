@@ -26,6 +26,38 @@ public class SteamSyncManualAndRemovalTests
         public IReadOnlyList<InstalledGame> Scan() => games;
     }
 
+    [Fact]
+    public void ScopedSyncWritesOneProfileAndRejectsStaleOrUnreadableTargets()
+    {
+        var root = Directory.CreateTempSubdirectory("nsl-profile-");
+        try
+        {
+            uint active = 42;
+            string Vdf(uint id) => Path.Combine(root.FullName, "userdata", id.ToString(), "config", "shortcuts.vdf");
+            ShortcutsVdfStore.Save(Vdf(42), []);
+            ShortcutsVdfStore.Save(Vdf(99), [new SteamShortcut { AppId = 10, AppName = "Private" }]);
+            var untouched = File.ReadAllBytes(Vdf(99));
+            var game = new InstalledGame { Title = "Example", Launcher = "GOG Galaxy", LaunchUri = "goggalaxy://example" };
+            var options = new Options { SteamPath = root.FullName, SkipArtwork = true, WrapperExePath = Path.Combine(root.FullName, "Wrapper.exe") };
+            var locator = new SteamLocator(new FakeRegistry(), new Logger(false), () => active);
+            var service = new SteamSyncService(new GameDetector([new FixedScanner([game])]), locator, new Logger(false));
+
+            Assert.True(service.Sync(options).Success);
+            Assert.Equal("Example", Assert.Single(ShortcutsVdfStore.ReadComplete(File.ReadAllBytes(Vdf(42)))).AppName);
+            Assert.Equal(untouched, File.ReadAllBytes(Vdf(99)));
+            active = 99;
+            Assert.Throws<InvalidOperationException>(() => service.Sync(options));
+            active = 42;
+            var partial = File.ReadAllBytes(Vdf(42))[..^1];
+            File.WriteAllBytes(Vdf(42), partial);
+            Assert.Throws<InvalidDataException>(() => service.Sync(options));
+            Assert.Equal(partial, File.ReadAllBytes(Vdf(42)));
+            Assert.Equal(untouched, File.ReadAllBytes(Vdf(99)));
+            Assert.Throws<InvalidOperationException>(() => new SteamLocator(activeProfile: () => 0));
+        }
+        finally { root.Delete(true); }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
