@@ -19,7 +19,7 @@
 
 ---
 
-**Non-Steam Launcher** es una utilidad ligera para Windows (.NET 9) que detecta y sincroniza automáticamente tus juegos instalados en plataformas de terceros (**Epic Games Store, EA App, Ubisoft Connect, Battle.net, GOG Galaxy y Xbox / PC Game Pass**) directamente en tu biblioteca de **Steam**, incluyendo carátulas y arte oficial.
+**Non-Steam Launcher** es una utilidad ligera para Windows (.NET 10) que detecta y sincroniza automáticamente tus juegos instalados en plataformas de terceros (**Epic Games Store, EA App, Ubisoft Connect, Battle.net, GOG Galaxy y Xbox / PC Game Pass**) directamente en tu biblioteca de **Steam**, incluyendo carátulas y arte oficial.
 
 Además, resuelve el clásico problema de seguimiento de tiempo de juego en Steam monitoreando el proceso real del juego en lugar del cliente de fondo.
 
@@ -102,7 +102,7 @@ NonSteamLauncher.exe "com.epicgames.launcher://apps/Item?action=launch" --close-
 
 ## 🛠️ Compilación
 
-Desarrollado en **.NET 9** para Windows x64 en ejecutable único autosuficiente (*Single File*):
+Compilá con el **SDK de .NET 10** para Windows x64. El ejecutable de archivo único requiere .NET 10 Desktop Runtime (x64).
 
 ```bash
 # Ejecutar suite de pruebas
