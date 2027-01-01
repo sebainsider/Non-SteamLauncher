@@ -13,7 +13,20 @@ public class ArtworkDownloadResult
 public class SteamArtworkService
 {
     private const string SgdbBaseUrl = "https://www.steamgriddb.com/api/v2";
+    private static readonly HttpClient SharedClient = CreateClient();
     private readonly HttpClient _httpClient;
+    private readonly CancellationToken _cancellationToken;
+    private readonly Func<bool>? _allowOnline;
+    private bool Allowed => !_cancellationToken.IsCancellationRequested && (_allowOnline?.Invoke() ?? true);
+
+    private HttpResponseMessage Send(HttpRequestMessage request)
+    {
+        if (!Allowed) return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+        var response = _httpClient.Send(request, _cancellationToken);
+        if (Allowed) return response;
+        response.Dispose();
+        return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+    }
     private readonly Logger _logger;
 
     private sealed record CachedGameArtwork(
@@ -25,21 +38,20 @@ public class SteamArtworkService
 
     private readonly Dictionary<string, CachedGameArtwork> _memoryCache = new(StringComparer.OrdinalIgnoreCase);
 
-    public SteamArtworkService(Logger? logger = null, HttpClient? httpClient = null)
+    public SteamArtworkService(Logger? logger = null, HttpClient? httpClient = null,
+        Func<bool>? allowOnline = null, CancellationToken cancellationToken = default)
     {
+        _cancellationToken = cancellationToken;
+        _allowOnline = allowOnline;
         _logger = logger ?? new Logger(verbose: true);
-        if (httpClient != null)
-        {
-            _httpClient = httpClient;
-        }
-        else
-        {
-            _httpClient = new HttpClient
-            {
-                Timeout = TimeSpan.FromSeconds(12)
-            };
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("NonSteamLauncher/1.7.0");
-        }
+        _httpClient = httpClient ?? SharedClient;
+    }
+
+    private static HttpClient CreateClient()
+    {
+        var client = new HttpClient(new HttpClientHandler { UseCookies = false }) { Timeout = TimeSpan.FromSeconds(12) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("NonSteamLauncher/1.10.3");
+        return client;
     }
 
     public ArtworkDownloadResult EnsureArtworkForShortcut(
@@ -50,6 +62,7 @@ public class SteamArtworkService
         bool dryRun = false)
     {
         var result = new ArtworkDownloadResult();
+        if (!Allowed) return result;
         uint appId = shortcut.AppId;
         string title = !string.IsNullOrWhiteSpace(game?.Title) ? game.Title : shortcut.AppName;
         if (string.IsNullOrWhiteSpace(title) || appId == 0)
@@ -167,6 +180,7 @@ public class SteamArtworkService
             AppId = appId
         };
 
+        if (!Allowed) return options;
         string title = game.Title;
         if (string.IsNullOrWhiteSpace(title))
             return options;
@@ -317,7 +331,7 @@ public class SteamArtworkService
             }
         }
 
-        return options;
+        return Allowed ? options : new GameArtworkOptions { Game = game, AppId = appId };
     }
 
     public ArtworkDownloadResult ApplySelectedArtworkForShortcut(
@@ -328,6 +342,7 @@ public class SteamArtworkService
         bool dryRun = false)
     {
         var result = new ArtworkDownloadResult();
+        if (!Allowed) return result;
         uint appId = shortcut.AppId != 0 ? shortcut.AppId : selection.AppId;
         string title = !string.IsNullOrWhiteSpace(game?.Title) ? game.Title : shortcut.AppName;
         if (string.IsNullOrWhiteSpace(title) || appId == 0)
@@ -353,6 +368,7 @@ public class SteamArtworkService
 
         foreach (var (pieceType, candidate) in selection.SelectedPieces)
         {
+            if (!Allowed) break;
             if (candidate == null || !IsHttpUrl(candidate.Url))
                 continue;
 
@@ -375,12 +391,10 @@ public class SteamArtworkService
                 _ => $"{appId}"
             };
 
-            // Remove conflicting extensions for this piece so Steam loads the newly selected artwork
-            DeleteExistingVariants(gridDir, baseName, ext, pieceType);
-
             string fileName = $"{baseName}{ext}";
             if (TryWriteAsset(gridDir, fileName, bytes))
             {
+                DeleteExistingVariants(gridDir, baseName, ext, pieceType);
                 downloaded++;
                 if (pieceType == ArtworkPieceType.Icon)
                 {
@@ -514,6 +528,7 @@ public class SteamArtworkService
             logoBytes, logoExt,
             iconBytes, iconExt);
 
+        if (!Allowed) return null;
         _memoryCache[cacheKey] = built;
         return built;
     }
@@ -613,11 +628,11 @@ public class SteamArtworkService
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
 
-            using var resp = _httpClient.Send(req);
+            using var resp = Send(req);
             if (!resp.IsSuccessStatusCode)
                 return null;
 
-            string json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            string json = resp.Content.ReadAsStringAsync(_cancellationToken).GetAwaiter().GetResult();
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
@@ -675,11 +690,11 @@ public class SteamArtworkService
             using var req = new HttpRequestMessage(HttpMethod.Get, endpointUrl);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
 
-            using var resp = _httpClient.Send(req);
+            using var resp = Send(req);
             if (!resp.IsSuccessStatusCode)
                 return new List<ArtworkCandidate>();
 
-            string json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            string json = resp.Content.ReadAsStringAsync(_cancellationToken).GetAwaiter().GetResult();
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
@@ -815,7 +830,7 @@ public class SteamArtworkService
         try
         {
             using var headReq = new HttpRequestMessage(HttpMethod.Head, url);
-            using var headResp = _httpClient.Send(headReq);
+            using var headResp = Send(headReq);
             if (headResp.IsSuccessStatusCode)
                 return true;
 
@@ -824,10 +839,10 @@ public class SteamArtworkService
                 headResp.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
                 using var getReq = new HttpRequestMessage(HttpMethod.Get, url);
-                using var getResp = _httpClient.Send(getReq);
+                using var getResp = Send(getReq);
                 if (!getResp.IsSuccessStatusCode)
                     return false;
-                byte[] data = getResp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                byte[] data = getResp.Content.ReadAsByteArrayAsync(_cancellationToken).GetAwaiter().GetResult();
                 return data.Length > 64;
             }
         }
@@ -897,11 +912,11 @@ public class SteamArtworkService
         {
             string url = $"https://store.steampowered.com/api/storesearch/?term={Uri.EscapeDataString(title)}&l=english&cc=US";
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            using var resp = _httpClient.Send(req);
+            using var resp = Send(req);
             if (!resp.IsSuccessStatusCode)
                 return null;
 
-            string json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            string json = resp.Content.ReadAsStringAsync(_cancellationToken).GetAwaiter().GetResult();
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
@@ -941,12 +956,12 @@ public class SteamArtworkService
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            using var resp = _httpClient.Send(req);
+            using var resp = Send(req);
             if (!resp.IsSuccessStatusCode)
                 return null;
 
-            byte[] data = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
-            return data.Length > 64 ? data : null;
+            byte[] data = resp.Content.ReadAsByteArrayAsync(_cancellationToken).GetAwaiter().GetResult();
+            return data.Length > 64 && Allowed ? data : null;
         }
         catch
         {
@@ -1036,20 +1051,33 @@ public class SteamArtworkService
         return null;
     }
 
-    private static bool TryWriteAsset(string gridDir, string fileName, byte[] bytes)
+    private bool TryWriteAsset(string gridDir, string fileName, byte[] bytes)
     {
+        if (!Allowed) return false;
+        string? temporary = null;
         try
         {
             if (!IsSafeAssetFileName(gridDir, fileName))
                 return false;
 
             string fullPath = Path.Combine(gridDir, fileName);
-            File.WriteAllBytes(fullPath, bytes);
+            temporary = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllBytes(temporary, bytes);
+            if (!Allowed) return false;
+            File.Move(temporary, fullPath, overwrite: true);
+            temporary = null;
             return true;
         }
         catch
         {
             return false;
+        }
+        finally
+        {
+            if (temporary != null)
+            {
+                try { File.Delete(temporary); } catch { }
+            }
         }
     }
 }

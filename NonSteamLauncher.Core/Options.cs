@@ -15,6 +15,7 @@ public class Options
     public string? SteamPath { get; set; }
     public string? WrapperExePath { get; set; }
     public string? SteamGridDbApiKey { get; set; }
+    public bool AllowExternalSettings { get; set; } = true;
     public bool SkipArtwork { get; set; }
     public string? SettingsFilePath { get; set; }
     public bool DryRun { get; set; }
@@ -240,7 +241,7 @@ public class Options
 
     public static void PrintHelp()
     {
-        Console.WriteLine("Non-Steam Launcher - Steam Third-Party Launcher Monitor & Library Sync (.NET 9)");
+        Console.WriteLine("Non-Steam Launcher - Steam Third-Party Launcher Monitor & Library Sync (.NET 10)");
         Console.WriteLine();
         Console.WriteLine("Usage:");
         Console.WriteLine("  NonSteamLauncher                             (Default / Double-click: Syncs games with Steam)");

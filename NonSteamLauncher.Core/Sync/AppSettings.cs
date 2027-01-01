@@ -40,12 +40,32 @@ public class AppSettings
         return Path.Combine(localAppData, "NonSteamLauncher", "settings.json");
     }
 
-    public static AppSettings Load(string? customFilePath = null)
+    public static AppSettings Load(string? customFilePath = null, bool allowExternal = true)
+        => Load(customFilePath, allowExternal, GetDefaultSettingsFilePath,
+            () => Environment.GetEnvironmentVariable("STEAMGRIDDB_API_KEY"), TryReadBoilrApiKey);
+
+    internal static AppSettings Load(string? customFilePath, bool allowExternal,
+        Func<string> defaultPath, Func<string?> environmentKey, Func<string?> boilrKey)
+    {
+        // Embedded clients can isolate their own settings from the standalone
+        // app's portable and per-user profiles, environment and BoilR.
+        bool custom = !string.IsNullOrWhiteSpace(customFilePath);
+        if (!custom && !allowExternal) return new AppSettings();
+        var settings = ReadFile(custom ? customFilePath! : defaultPath());
+        if (!allowExternal || !string.IsNullOrWhiteSpace(settings.SteamGridDbApiKey)) return settings;
+
+        // Recover only the key when the host permits it. Do not import language
+        // or artwork preferences from another application.
+        string? key = custom ? ReadFile(defaultPath()).SteamGridDbApiKey : null;
+        if (string.IsNullOrWhiteSpace(key)) key = environmentKey();
+        if (string.IsNullOrWhiteSpace(key)) key = boilrKey();
+        if (!string.IsNullOrWhiteSpace(key)) settings.SteamGridDbApiKey = key.Trim();
+        return settings;
+    }
+
+    private static AppSettings ReadFile(string path)
     {
         var settings = new AppSettings();
-        string path = !string.IsNullOrWhiteSpace(customFilePath)
-            ? customFilePath
-            : GetDefaultSettingsFilePath();
 
         if (File.Exists(path))
         {
@@ -61,26 +81,6 @@ public class AppSettings
             catch
             {
                 // Ignore malformed settings file and use defaults
-            }
-        }
-
-        // Fallback 1: Environment variable STEAMGRIDDB_API_KEY
-        if (string.IsNullOrWhiteSpace(settings.SteamGridDbApiKey))
-        {
-            string? envKey = Environment.GetEnvironmentVariable("STEAMGRIDDB_API_KEY");
-            if (!string.IsNullOrWhiteSpace(envKey))
-            {
-                settings.SteamGridDbApiKey = envKey.Trim();
-            }
-        }
-
-        // Fallback 2: Auto-import API key from BoilR config (%APPDATA%\boilr\config.toml) if user migrated from BoilR
-        if (string.IsNullOrWhiteSpace(settings.SteamGridDbApiKey))
-        {
-            string? boilrKey = TryReadBoilrApiKey();
-            if (!string.IsNullOrWhiteSpace(boilrKey))
-            {
-                settings.SteamGridDbApiKey = boilrKey;
             }
         }
 

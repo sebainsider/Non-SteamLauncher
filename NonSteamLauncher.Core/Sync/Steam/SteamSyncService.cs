@@ -219,11 +219,13 @@ public class SteamSyncService
 
     private AppSettings ResolveSettings(Options options)
     {
-        var settings = AppSettings.Load(options.SettingsFilePath);
+        if (options.SkipArtwork && string.IsNullOrWhiteSpace(options.SteamGridDbApiKey))
+            return new AppSettings { DownloadArtwork = false };
+        var settings = AppSettings.Load(options.SettingsFilePath, options.AllowExternalSettings);
         if (!string.IsNullOrWhiteSpace(options.SteamGridDbApiKey))
         {
             settings.SteamGridDbApiKey = options.SteamGridDbApiKey.Trim();
-            if (!options.DryRun)
+            if (!options.DryRun && (options.AllowExternalSettings || !string.IsNullOrWhiteSpace(options.SettingsFilePath)))
             {
                 settings.Save(options.SettingsFilePath);
             }
@@ -389,7 +391,7 @@ public class SteamSyncService
     /// </summary>
     public SteamSyncResult SyncArtworkForExistingGames(Options options)
     {
-        var settings = AppSettings.Load(options.SettingsFilePath);
+        var settings = ResolveSettings(options);
         if (!settings.DownloadArtwork || options.SkipArtwork)
         {
             return Inspect(options);
@@ -538,7 +540,7 @@ public class SteamSyncService
         Options options,
         IReadOnlyList<GameArtworkSelection> selections)
     {
-        if (selections.Count == 0)
+        if (options.SkipArtwork || selections.Count == 0)
             return Inspect(options);
 
         string? steamDir = _steamLocator.FindSteamInstallDirectory(options.SteamPath);
